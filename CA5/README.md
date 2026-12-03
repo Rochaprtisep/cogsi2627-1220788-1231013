@@ -434,7 +434,194 @@ A produção passou a servir a versão do build (`1.1.1`, ambiente `production`)
 
 ## 6. Alternativa CI/CD — GitHub Actions
 
-*(Em desenvolvimento na segunda fase do projeto — análise comparativa detalhada entre Jenkins e GitHub Actions, diagrama da arquitetura alternativa e implementação do workflow `.github/workflows/ca5-part2.yml`).*
+Como alternativa ao Jenkins foi analisado o **GitHub Actions**, o serviço de CI/CD integrado no GitHub, onde o repositório do grupo já está alojado. Esta secção compara as duas ferramentas e descreve **o design** de uma solução em GitHub Actions que cumpriria os mesmos objetivos das Partes 1 e 2. A alternativa **não foi implementada**: o que se segue é o desenho da solução, com esboços dos workflows para tornar o design concreto.
+
+### 6.1. Comparação Jenkins vs GitHub Actions
+
+| Característica | Jenkins (solução base) | GitHub Actions (alternativa) |
+|---|---|---|
+| **Alojamento** | Self-hosted: o grupo instala, atualiza e protege o controller (Windows, porta 9090) | SaaS: o orquestrador é do GitHub; só os *runners* podem ser próprios |
+| **Definição da pipeline** | `Jenkinsfile` em Groovy (declarativo, com blocos `script` quando necessário) | Ficheiros YAML em `.github/workflows/` (obrigatoriamente na raiz do repositório) |
+| **Triggers** | Webhook do GitHub → Jenkins; exigiu túnel **ngrok** e endpoint `/github-webhook/` | Nativos (`on: push`, `pull_request`, `workflow_dispatch`, `schedule`); sem webhook nem exposição do host |
+| **Branch awareness** | Job *Multibranch Pipeline* + `when { branch 'main' }` | Filtro `on.push.branches` + `if: github.ref == 'refs/heads/main'` + *Environments* com regra de branch |
+| **Agentes / execução** | Nós configurados à mão (SSH, JavaPath, Tool Locations por SO) | Runners GitHub-hosted (Linux, Windows, macOS) já com JDK/Docker; runners self-hosted para redes privadas |
+| **Paralelismo / distribuição** | `parallel { }` com `agent` por ramo; depende dos executores disponíveis | Cada *job* corre num runner próprio; jobs sem dependência (`needs`) correm em paralelo; `strategy.matrix` |
+| **Parâmetros manuais** | `parameters { booleanParam('DEPLOY') }` | `workflow_dispatch.inputs` (boolean, choice, string) |
+| **Artefactos** | `archiveArtifacts` guardados no `JENKINS_HOME` enquanto o build existir | `actions/upload-artifact` (retenção limitada, por omissão 90 dias) ou **GitHub Releases** (permanentes) |
+| **Resultados de testes** | `junit` com tendências e página *Test Result* | Sem equivalente nativo; usa-se uma action (ex.: `dorny/test-reporter`) ou só o upload dos relatórios |
+| **Segredos** | Jenkins Credentials + `withCredentials` (máscara nos logs) | *Secrets* de repositório/ambiente, mascarados automaticamente nos logs |
+| **Aprovações / proteção de produção** | Plugins (`input`, Role Strategy) | *Environments* com *required reviewers*, *wait timer* e *deployment branches* nativos |
+| **Notificações** | Plugin Email Extension (SMTP Mailtrap) | Email nativo do GitHub em falhas; Slack/Teams/email por actions do Marketplace |
+| **Extensibilidade** | ~2000 plugins; risco de incompatibilidades nas atualizações | Marketplace de actions reutilizáveis; versões fixadas por tag/SHA |
+| **Visualização** | Stage View / Blue Ocean | Grafo de jobs no separador *Actions*, logs por step |
+| **Custo** | Grátis, mas consome recursos e manutenção do host | Grátis para repositórios públicos; minutos limitados em privados (runners self-hosted não contam) |
+| **Portabilidade** | Independente do fornecedor Git | Dependente do GitHub (*vendor lock-in*) |
+
+**Conclusões da comparação:**
+
+* O GitHub Actions elimina a maior fonte de atrito da Parte 2: **não é preciso expor o Jenkins à Internet** (ngrok, crumb CSRF, desativar o acesso anónimo). Os eventos de push disparam o workflow diretamente no GitHub e os runners self-hosted fazem *long polling* de saída por HTTPS, sem portas abertas no host.
+* O Jenkins dá **mais controlo** (tudo corre na nossa infraestrutura, sem limites de minutos nem de retenção) e tem melhor suporte nativo para resultados de testes e artefactos históricos, o que é relevante para o **rollback da Parte 1**.
+* Em ambos os casos o deploy para as VMs exige um executor **dentro da rede privada `192.168.56.0/24`**: no Jenkins é o agente SSH (`ctrl`/`ctrl2`); no GitHub Actions seria um **runner self-hosted** nessas mesmas VMs. O Ansible, o Vagrant e o Dockerfile mantêm-se iguais.
+
+### 6.2. Arquitetura da Solução Alternativa
+
+```mermaid
+flowchart LR
+    dev[Push em development/main] --> gh[GitHub Actions]
+    gh --> a[assemble<br/>ubuntu-latest]
+    a --> u[unit-tests<br/>ubuntu-latest]
+    a --> i[integration-tests<br/>windows-latest]
+    u --> d[docker<br/>build + push]
+    i --> d
+    d -->|só main| p[deploy<br/>self-hosted ctrl2]
+    p -->|ansible-playbook| prod[(VM prod<br/>192.168.56.31)]
+    d --> hub[(Docker Hub)]
+    prod -.pull.-> hub
+```
+
+| Componente | Papel no design |
+|---|---|
+| **Runners GitHub-hosted** (`ubuntu-latest`, `windows-latest`) | Checkout, Gradle, testes e build/push da imagem. Não precisam de aceder às VMs. O runner Windows substitui o controller Windows na execução distribuída dos testes de integração. |
+| **Runner self-hosted no `ctrl`** (labels `self-hosted, linux, ca5-p1`) | Parte 1: corre o Ansible contra `blue`/`green`. Instalado pelo `provision/ctrl.sh` (script `config.sh` do runner com um token de registo passado como variável de ambiente, nunca no repositório). |
+| **Runner self-hosted no `ctrl2`** (labels `self-hosted, linux, ca5-p2`) | Parte 2: corre o `deploy.yml` contra a VM `prod` e os health checks. |
+| **GitHub Secrets** | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` e `SLACK_WEBHOOK_URL` (opcional). Substituem as credenciais `dockerhub` e `smtp` do Jenkins; a credencial `github-pat` deixa de ser necessária, porque o workflow usa o `GITHUB_TOKEN` automático. |
+| **Environment `production`** | Restrito ao branch `main` (*deployment branches*), contém os segredos de produção e, opcionalmente, um *required reviewer*. Garante o "deploy só a partir de `main`" também do lado do servidor, não só no YAML. |
+| **GitHub Releases** | Repositório de artefactos estáveis da Parte 1 (`stable-v1.0.N`), com o JAR e o `SHA256SUMS`, sem limite de retenção. |
+
+Ficheiros previstos (não criados):
+
+```text
+.github/workflows/
+  ca5-part1.yml            # build, testes, release stable-v1.0.N, deploy opcional no green
+  ca5-part1-rollback.yml   # rollback manual para uma release estável
+  ca5-part2.yml            # build, testes paralelos, Docker Hub, deploy em main
+```
+
+### 6.3. Design da Parte 1 (VMs blue/green e rollback)
+
+Mapeamento dos requisitos para o workflow `ca5-part1.yml`:
+
+| Requisito (Jenkins) | Design em GitHub Actions |
+|---|---|
+| Checkout do branch `development` | `on: workflow_dispatch` + `on: push: branches: [development]`; `actions/checkout@v4` com `ref: development` |
+| Parâmetro booleano `DEPLOY` | `workflow_dispatch.inputs.deploy` (`type: boolean`, `default: false`); o job de deploy tem `if: inputs.deploy` |
+| Assemble | `actions/setup-java@v4` (Temurin 17, cache Gradle) + `./gradlew clean bootJar -PappVersion=1.0.${{ github.run_number }}` |
+| Test + publicação | `./gradlew test` + `dorny/test-reporter` sobre `build/test-results/test/*.xml` |
+| Archive com tag `stable-v1.0.N` só se os testes passarem | Job `release` com `needs: test`: `sha256sum` e `gh release create stable-v1.0.N bookstore-stable-v1.0.N.jar SHA256SUMS`. Como depende do job de testes, uma falha impede a criação da tag e da release. |
+| Deploy no `green` com Ansible | Job `deploy` com `runs-on: [self-hosted, ca5-p1]`, `needs: release`: `ansible-playbook deploy-green.yml -e stable_version=... ` |
+| Health check pós-deploy | Step seguinte no mesmo job: `curl` a `/actuator/health` e `/info/details` do `192.168.56.22` com *retry* |
+| Notificação | Job `notify` com `if: always()` que lê `needs.*.result` e escreve no `$GITHUB_STEP_SUMMARY` |
+
+**Rollback (`ca5-part1-rollback.yml`):** workflow só com `workflow_dispatch` e um input `stable_version` (ex.: `stable-v1.0.2`), a correr no runner `ca5-p1`. A role `bookstore_artifact` seria alterada numa única tarefa: em vez de descarregar o JAR da REST API do Jenkins (com `JENKINS_USER`/`JENKINS_TOKEN`), descarrega-o da release com `gh release download $STABLE_VERSION` (usando o `GITHUB_TOKEN`) e valida o `SHA256SUMS`. As restantes tarefas (parar o serviço, trocar o symlink `current.jar`, arrancar, health check) mantêm-se.
+
+> Nota: a escolha de **Releases** em vez de `upload-artifact` é deliberada. Os artefactos de workflow expiram (90 dias por omissão) e o rollback tem de conseguir recuperar versões antigas; as releases ficam associadas a uma tag Git, o que dá rastreabilidade direta entre versão, commit e binário.
+
+### 6.4. Design da Parte 2 (Docker Hub e produção)
+
+Esboço do `ca5-part2.yml` (design, não implementado):
+
+```yaml
+name: ca5-part2
+on:
+  push:
+    branches: [main, development]       # substitui o webhook + ngrok
+concurrency:
+  group: ca5-part2-${{ github.ref }}    # equivalente a disableConcurrentBuilds()
+  cancel-in-progress: false
+env:
+  APP_DIR: CA1/part2
+  IMAGE: rochaprt/cogsi-ca5-bookstore
+  APP_VERSION: 1.1.${{ github.run_number }}
+  IMAGE_TAG: ${{ github.ref_name }}-${{ github.run_number }}
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17', cache: gradle }
+      - run: cd $APP_DIR && ./gradlew clean bootJar -PappVersion=$APP_VERSION
+      - uses: actions/upload-artifact@v4
+        with: { name: jar, path: "${{ env.APP_DIR }}/app/build/libs/*.jar" }
+
+  unit-tests:                           # corre em paralelo com integration-tests
+    needs: assemble
+    runs-on: ubuntu-latest
+    steps: [ checkout, setup-java, "./gradlew test", test-reporter ]
+
+  integration-tests:                    # runner diferente (Windows): execução distribuída
+    needs: assemble
+    runs-on: windows-latest
+    steps: [ checkout, setup-java, "gradlew.bat integrationTest", test-reporter ]
+
+  docker:
+    needs: [unit-tests, integration-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4     # o mesmo JAR testado (build once, deploy many)
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6      # Build and Tag + Push
+        with:
+          context: docker-ctx
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            APP_VERSION=${{ env.APP_VERSION }}
+            GIT_COMMIT=${{ github.sha }}
+      - uses: actions/upload-artifact@v4       # Archive: Dockerfile + build-metadata.json
+        with: { name: build-metadata, path: "CA5/part2/Dockerfile\nbuild-metadata.json" }
+
+  deploy:
+    needs: docker
+    if: github.ref == 'refs/heads/main'      # deploy apenas em main
+    runs-on: [self-hosted, linux, ca5-p2]    # ctrl2, dentro da rede 192.168.56.0/24
+    environment: production                  # regra de branch + segredos de produção
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd CA5/part2/ansible && ansible-playbook deploy.yml -e image=$IMAGE -e image_tag=$IMAGE_TAG
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      - run: |                                 # Deployment Verification
+          curl -fsS --retry 20 --retry-delay 3 --retry-all-errors http://192.168.56.31:8080/actuator/health | grep -q UP
+          curl -fsS http://192.168.56.31:8080/info/details | grep -q "$APP_VERSION"
+
+  notify:
+    needs: [assemble, unit-tests, integration-tests, docker, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: slackapi/slack-github-action@v2  # ou email via action SMTP
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: '{"text":"CA5 ${{ github.ref_name }} #${{ github.run_number }}: ${{ contains(needs.*.result, ''failure'') && ''FAILURE'' || ''SUCCESS'' }}"}'
+```
+
+Notas sobre o design:
+
+* **Testes paralelos e distribuídos:** `unit-tests` e `integration-tests` dependem só de `assemble`, por isso o GitHub agenda-os em simultâneo, em runners diferentes (Linux e Windows). Não é preciso configurar nós nem executores.
+* **Deploy só em `main`, em duas camadas:** o `if:` no job evita o deploy a partir de `development`, e o *environment* `production` com *deployment branches* = `main` impede que outro branch use os segredos de produção, mesmo que alguém altere o YAML.
+* **Playbook reutilizado:** o `deploy.yml` (instalar Docker, login no Docker Hub, pull pela tag, remover o contentor antigo, arrancar o novo) não muda, porque recebe as credenciais pelas mesmas variáveis `DH_USER`/`DH_TOKEN`.
+* **Archive:** os metadados (imagem, tag, commit, `github.run_id`) e o Dockerfile vão para `upload-artifact`; a imagem fica também rastreável no Docker Hub pelas labels OCI do Dockerfile.
+
+### 6.5. Limitações e Requisitos Não Cobertos pelo Design
+
+| Ponto | Limitação | Mitigação proposta |
+|---|---|---|
+| Acesso às VMs | Runners GitHub-hosted não alcançam `192.168.56.0/24` | Runners self-hosted no `ctrl`/`ctrl2` (só ligações de saída) |
+| Segurança dos runners self-hosted | Num repositório público, um PR de um fork poderia executar código no runner | O repositório é privado; o workflow não reage a `pull_request` de forks e o job de deploy está protegido pelo environment |
+| Retenção de artefactos | `upload-artifact` expira (90 dias por omissão) | Versões estáveis guardadas em GitHub Releases |
+| Resultados de testes | Sem página *Test Result* com histórico como no Jenkins | `dorny/test-reporter` (resumo por execução) + upload dos relatórios HTML |
+| Minutos de execução | Repositório privado tem minutos limitados nos runners GitHub-hosted (Windows conta a dobrar) | Correr os testes de integração também num runner self-hosted, se o limite for atingido |
+| Dependência do fornecedor | Workflows só funcionam no GitHub | Lógica de deploy mantida no Ansible e no Dockerfile, reutilizáveis noutra ferramenta |
+
+Em resumo, o GitHub Actions cobre todos os requisitos funcionais das duas partes e simplifica os triggers e a gestão de agentes. O Jenkins continua a ser a opção com mais controlo sobre a infraestrutura, retenção de artefactos e relatórios de testes, que neste trabalho tiveram peso no rollback da Parte 1.
 
 ---
 
