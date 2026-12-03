@@ -1,0 +1,7 @@
+.vagrant/
+keys/
+secrets/
+*.retry
+*.log
+grafana-data/
+prometheus-data/
