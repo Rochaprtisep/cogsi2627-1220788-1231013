@@ -7,7 +7,7 @@ export DEBIAN_FRONTEND=noninteractive
 SITE=/etc/nginx/sites-available/bookstore
 
 missing=""
-for p in nginx curl; do
+for p in nginx curl ufw; do
   dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
 done
 if [ -n "$missing" ]; then
@@ -34,6 +34,15 @@ if [ -e /etc/nginx/sites-enabled/default ]; then
   rm -f /etc/nginx/sites-enabled/default
   changed=1
 fi
+
+# --- Firewall: SSH for Vagrant and HTTP for users; everything else closed ---
+# (node-exporter.sh adds port 9100 for the monitor VM)
+ufw default deny incoming  >/dev/null
+ufw default allow outgoing >/dev/null
+ufw allow 22/tcp >/dev/null
+ufw allow 80/tcp comment 'Nginx (Bookstore entry point)' >/dev/null
+ufw --force enable >/dev/null
+ufw status numbered
 
 nginx -t -q                       # never reload a broken configuration
 systemctl enable --quiet --now nginx
