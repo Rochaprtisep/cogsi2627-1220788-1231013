@@ -57,6 +57,13 @@ def custom_ssh(node, name)
     destination: "/home/vagrant/.ssh/authorized_keys"
 end
 
+# Infrastructure monitoring: every VM exposes host-level metrics (node_exporter on :9100)
+def node_exporter(node)
+  node.vm.provision "node-exporter", type: "shell", path: "provision/node-exporter.sh", env: {
+    "MONITOR_IP" => MONITOR_IP,
+  }
+end
+
 Vagrant.configure("2") do |config|
   config.vm.box              = BOX_NAME
   config.vm.box_version      = BOX_VERSION
@@ -80,6 +87,7 @@ Vagrant.configure("2") do |config|
       "DB_PASSWORD" => DB_PASSWORD,
       "APP_IP"      => APP_IP,
     }
+    node_exporter(db)
   end
 
   # ---------------------------------------------------------------- app
@@ -110,6 +118,7 @@ Vagrant.configure("2") do |config|
       "DB_USER"     => DB_USER,
       "DB_PASSWORD" => DB_PASSWORD,
     }
+    node_exporter(app)
   end
 
   # ---------------------------------------------------------------- proxy
@@ -126,6 +135,7 @@ Vagrant.configure("2") do |config|
     proxy.vm.provision "proxy", type: "shell", path: "provision/proxy.sh", env: {
       "APP_IP" => APP_IP,
     }
+    node_exporter(proxy)
   end
 
   # ---------------------------------------------------------------- monitor
@@ -140,5 +150,6 @@ Vagrant.configure("2") do |config|
       vb.cpus   = 1
     end
     custom_ssh(monitor, "monitor")
+    node_exporter(monitor)
   end
 end
