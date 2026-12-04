@@ -139,7 +139,8 @@ Vagrant.configure("2") do |config|
   end
 
   # ---------------------------------------------------------------- monitor
-  # Dedicated VM for the observability stack (Prometheus is installed in step 4)
+  # Dedicated VM for the observability stack. Defined last, so every target already exists
+  # when Prometheus starts scraping.
   config.vm.define "monitor" do |monitor|
     monitor.vm.hostname = "monitor"
     monitor.vm.network "private_network", ip: MONITOR_IP
@@ -151,5 +152,6 @@ Vagrant.configure("2") do |config|
     end
     custom_ssh(monitor, "monitor")
     node_exporter(monitor)
+    monitor.vm.provision "monitor", type: "shell", path: "provision/monitor.sh"
   end
 end
