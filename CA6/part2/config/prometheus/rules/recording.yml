@@ -1,0 +1,59 @@
+# CA6 Part 2 - Recording rules
+# Naming convention level:metric:operation (https://prometheus.io/docs/practices/rules/)
+# The resulting series are used by the alerting rules (alerts.yml) and by the Grafana dashboard.
+groups:
+  # ------------------------------------------------------------------ infrastructure
+  - name: ca6-recording-infra
+    interval: 15s
+    rules:
+      # RATE + aggregation: fraction of CPU busy per VM (average over all cores, 2 m window)
+      - record: instance:node_cpu_utilisation:ratio
+        expr: 1 - avg by (job, instance, env, group, role) (rate(node_cpu_seconds_total{mode="idle"}[2m]))
+
+      # Fraction of RAM in use per VM (MemAvailable already counts reclaimable cache)
+      - record: instance:node_memory_utilisation:ratio
+        expr: 1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)
+
+      # Fraction of the root filesystem in use per VM
+      - record: instance:node_filesystem_utilisation:ratio
+        expr: 1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})
+
+      # AGGREGATION: availability (0..1) per service (job) and per group of hosts
+      - record: job:up:avg
+        expr: avg by (job, env) (up)
+      - record: group:up:avg
+        expr: avg by (group, env) (up)
+
+  # ------------------------------------------------------------------ application
+  - name: ca6-recording-app
+    interval: 10s
+    rules:
+      # RATE: HTTP throughput (req/s), excluding the Prometheus scrapes of /actuator/*
+      - record: instance:http_requests:rate1m
+        expr: sum by (job, instance, env, group) (rate(http_server_requests_seconds_count{job="bookstore", uri!~"/actuator.*"}[1m]))
+
+      # RATE: 5xx responses per second. "or ... * 0" returns 0 instead of no data while there was never a 5xx
+      - record: instance:http_requests_5xx:rate1m
+        expr: |
+          sum by (job, instance, env, group) (rate(http_server_requests_seconds_count{job="bookstore", uri!~"/actuator.*", status=~"5.."}[1m]))
+            or
+          sum by (job, instance, env, group) (rate(http_server_requests_seconds_count{job="bookstore", uri!~"/actuator.*"}[1m])) * 0
+
+      # Fraction of requests that fail with 5xx
+      - record: instance:http_requests_errors:ratio1m
+        expr: instance:http_requests_5xx:rate1m / instance:http_requests:rate1m
+
+      # 95th percentile of the HTTP latency (seconds), from the Actuator histogram buckets
+      - record: instance:http_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (le, job, instance, env, group) (rate(http_server_requests_seconds_bucket{job="bookstore", uri!~"/actuator.*"}[5m])))
+
+      # AGGREGATION: JVM heap in use / maximum heap (pools without a maximum report -1 and are ignored)
+      - record: instance:jvm_heap_utilisation:ratio
+        expr: |
+          sum by (job, instance, env, group) (jvm_memory_used_bytes{job="bookstore", area="heap"})
+            /
+          sum by (job, instance, env, group) (jvm_memory_max_bytes{job="bookstore", area="heap"} > 0)
+
+      # RATE (business): orders created per second (custom Micrometer counter)
+      - record: instance:bookstore_orders_placed:rate5m
+        expr: sum by (job, instance, env, group) (rate(bookstore_orders_placed_total[5m]))
