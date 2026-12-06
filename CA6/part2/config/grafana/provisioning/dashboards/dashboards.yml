@@ -1,0 +1,13 @@
+# CA6 Part 2 - Grafana dashboard provider: loads every JSON in /var/lib/grafana/dashboards
+# (copied from config/grafana/dashboards by provision/monitor.sh) into the "CA6" folder.
+apiVersion: 1
+
+providers:
+  - name: ca6
+    folder: CA6
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true       # can be edited in the UI, but the source of truth is the JSON in Git
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
