@@ -1,0 +1,23 @@
+# CA6 Part 2 - Grafana data sources (provisioned at startup from /etc/grafana/provisioning/datasources)
+# Fixed uids, so the dashboard JSON can reference them on any fresh installation.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://localhost:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s        # = global scrape_interval: $__rate_interval is never smaller than 4 scrapes
+
+  - name: Alertmanager
+    uid: alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://localhost:9093
+    editable: false
+    jsonData:
+      implementation: prometheus

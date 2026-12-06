@@ -40,6 +40,12 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9093']
         labels: { instance: monitor, tier: monitoring, env: ca6, group: observability, role: monitor }
+  
+  - job_name: grafana
+    static_configs:
+      - targets: ['localhost:3000']
+        labels: { instance: monitor, tier: monitoring, env: ca6, group: observability, role: monitor }
+  
   # ---------------------------------------------------------------- infrastructure (node_exporter on every VM)
   - job_name: node
     static_configs:
