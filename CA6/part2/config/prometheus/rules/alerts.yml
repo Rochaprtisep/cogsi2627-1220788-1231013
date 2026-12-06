@@ -1,0 +1,94 @@
+# CA6 Part 2 - Alerting rules
+# Severity levels: critical (service affected, act now) | warning (degradation, act soon)
+# "for": short for critical conditions (fast detection), longer for warnings (avoid flapping on short spikes)
+groups:
+  # ------------------------------------------------------------------ service unavailability
+  - name: ca6-availability
+    rules:
+      - alert: BookstoreDown
+        expr: up{job="bookstore"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Bookstore indisponível em {{ $labels.instance }}"
+          description: "O Prometheus não consegue obter /actuator/prometheus de {{ $labels.instance }} ({{ $labels.group }}) há mais de 1 minuto. A aplicação está parada ou inacessível."
+
+      - alert: HostDown
+        expr: up{job="node"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "VM {{ $labels.instance }} ({{ $labels.group }}) não responde"
+          description: "O node_exporter de {{ $labels.instance }} está DOWN há mais de 2 minutos: a VM pode estar desligada ou sem rede."
+
+      - alert: ObservabilityComponentDown
+        expr: up{tier="monitoring"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Componente de observabilidade {{ $labels.job }} em baixo"
+          description: "{{ $labels.job }} em {{ $labels.instance }} não responde há mais de 2 minutos."
+
+  # ------------------------------------------------------------------ high resource utilisation
+  - name: ca6-resources
+    rules:
+      - alert: HighCpuUsage
+        expr: instance:node_cpu_utilisation:ratio > 0.80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU elevado em {{ $labels.instance }}"
+          description: "CPU a {{ $value | humanizePercentage }} há mais de 2 minutos (limite: 80%)."
+
+      - alert: HighMemoryUsage
+        expr: instance:node_memory_utilisation:ratio > 0.90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Memória elevada em {{ $labels.instance }}"
+          description: "Memória a {{ $value | humanizePercentage }} há mais de 5 minutos (limite: 90%)."
+
+      - alert: DiskAlmostFull
+        expr: instance:node_filesystem_utilisation:ratio > 0.85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disco quase cheio em {{ $labels.instance }}"
+          description: "O sistema de ficheiros / está a {{ $value | humanizePercentage }} (limite: 85%)."
+
+  # ------------------------------------------------------------------ abnormal application behaviour
+  - name: ca6-application
+    rules:
+      - alert: HighHttpErrorRate
+        # only with real traffic (> 0.1 req/s), so one isolated failure does not fire the alert
+        expr: instance:http_requests_errors:ratio1m > 0.05 and instance:http_requests:rate1m > 0.1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Taxa de erros 5xx elevada no Bookstore ({{ $labels.instance }})"
+          description: "{{ $value | humanizePercentage }} dos pedidos HTTP estão a falhar com 5xx (limite: 5%)."
+
+      - alert: HighRequestLatency
+        expr: instance:http_request_duration_seconds:p95_5m > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latência p95 elevada no Bookstore ({{ $labels.instance }})"
+          description: "95% dos pedidos demoram até {{ $value | humanizeDuration }} (limite: 500 ms; baseline medida na Parte 1: ~66 ms)."
+
+      - alert: JvmHeapHigh
+        expr: instance:jvm_heap_utilisation:ratio > 0.90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Heap da JVM quase cheio em {{ $labels.instance }}"
+          description: "Heap a {{ $value | humanizePercentage }} do máximo há mais de 5 minutos."
