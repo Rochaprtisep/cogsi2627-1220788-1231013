@@ -1,0 +1,551 @@
+# CA6 - Alternative solution: Zabbix objects that configuration.import does not cover (host groups,
+# autoregistration, alert routing, global dashboard). Applied through the JSON-RPC API by
+# provision/zabbix-config.py, which resolves the names below (groups, templates, hosts, items) to IDs
+# and creates or updates each object by name (idempotent: running it again changes nothing).
+
+# ------------------------------------------------------------------ host groups (= "group" label)
+# Every host is in "CA6" (all) and in the group of its layer of the architecture.
+host_groups:
+  - CA6
+  - CA6/edge
+  - CA6/backend
+  - CA6/data
+  - CA6/observability
+
+# Host created by the Zabbix packages (passive agent on 127.0.0.1). The monitor VM registers itself
+# as "monitor" with the CA6 templates, so the default host is removed.
+remove_hosts:
+  - Zabbix server
+
+# ------------------------------------------------------------------ autoregistration (= static_configs + labels)
+# The agents send HostMetadata "ca6 group=<group> role=<vm>" (Vagrantfile). Each action matches one
+# group and gives the new host its host groups and templates: no host is created by hand.
+autoregistration:
+  - name: 'CA6 autoregistration: edge'
+    metadata: 'group=edge'
+    groups: [CA6, CA6/edge]
+    templates: ['CA6 Linux host', 'CA6 Nginx proxy']
+  - name: 'CA6 autoregistration: backend'
+    metadata: 'group=backend'
+    groups: [CA6, CA6/backend]
+    templates: ['CA6 Linux host', 'CA6 Bookstore']
+  - name: 'CA6 autoregistration: data'
+    metadata: 'group=data'
+    groups: [CA6, CA6/data]
+    templates: ['CA6 Linux host', 'CA6 H2 database']
+  - name: 'CA6 autoregistration: observability'
+    metadata: 'group=observability'
+    groups: [CA6, CA6/observability]
+    templates: ['CA6 Linux host', 'CA6 Zabbix stack', 'CA6 Aggregates', 'Zabbix server health']
+
+# ------------------------------------------------------------------ alert routing (= Alertmanager route + receivers)
+# Receivers: two media of the user Admin, each accepting only some severities (severity filter).
+notifications:
+  user: Admin
+  media:
+    - mediatype: 'CA6 alert-logger webhook'
+      sendto: 'http://127.0.0.1:5001/critical'
+      severities: [high, disaster]
+    - mediatype: 'CA6 alert-logger webhook'
+      sendto: 'http://127.0.0.1:5001/warning'
+      severities: [warning, average]
+
+# Routes: one trigger action per severity level, each with its own escalation policy.
+#   critical (HIGH/DISASTER): notify at once and repeat every 30 min while the problem lasts
+#                             (base: group_wait 10s, repeat_interval 30m)
+#   warning (WARNING/AVERAGE): notify only if the problem still exists after 1 min (base: group_wait 1m),
+#                             then repeat every 4 h (base: repeat_interval 4h)
+# Both send the recovery message (base: send_resolved: true). Inhibition is done with trigger
+# dependencies in templates.yaml (a dependent trigger does not fire while its master is in problem).
+trigger_actions:
+  - name: 'CA6 route: critical'
+    host_group: CA6
+    severity_from: high
+    esc_period: 30m
+    notify:
+      user: Admin
+      mediatype: 'CA6 alert-logger webhook'
+      step_from: 1
+      step_to: 0          # 0 = repeat until the problem is resolved
+    recovery: true
+  - name: 'CA6 route: warning'
+    host_group: CA6
+    severity_from: warning
+    severity_to: average
+    esc_period: 1m        # step 1 at 0 s (nothing), step 2 at 1 min
+    notify:
+      user: Admin
+      mediatype: 'CA6 alert-logger webhook'
+      step_from: 2
+      step_to: 0
+      esc_period: 4h      # interval between the following steps
+    recovery: true
+
+# ------------------------------------------------------------------ global dashboard (= Grafana dashboard)
+# Field values: int -> integer field, string -> text field, {group: name} -> host group,
+# {item: [host, key]} -> item, {graph: [host, name]} -> graph; a list becomes <field>.0, <field>.1, ...
+# Grid: 72 columns wide; "height" in rows.
+dashboard:
+  name: 'Bookstore — Operational Overview (Zabbix)'
+  auto_start: 0          # no slideshow: the pages are opened by hand
+  display_period: 30
+  pages:
+    # ================================================================ 1. overview: is the system healthy? where?
+    - name: 'Visão geral'
+      widgets:
+        - type: problemsbysv
+          name: 'Problemas por grupo (camada) e severidade'
+          x: 0
+          y: 0
+          width: 72
+          height: 3
+          fields:
+            groupids: [{group: CA6/edge}, {group: CA6/backend}, {group: CA6/data}, {group: CA6/observability}]
+            show_type: 0          # one line per host group
+            show_timeline: 1
+        - type: honeycomb
+          name: 'Disponibilidade por VM (agente Zabbix)'
+          x: 0
+          y: 3
+          width: 24
+          height: 6
+          fields:
+            groupids: [{group: CA6}]
+            items: ['Agente Zabbix disponível']
+            primary_label: '{HOST.NAME}'
+            secondary_label_type: 0
+            secondary_label: '{ITEM.LASTVALUE}'
+            thresholds.0.color: 'E45959'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: '59DB8F'
+            thresholds.1.threshold: '1'
+        - type: honeycomb
+          name: 'Disponibilidade por serviço'
+          x: 24
+          y: 3
+          width: 24
+          height: 6
+          fields:
+            groupids: [{group: CA6}]
+            items: ['Bookstore disponível*', 'H2: porta 9092*', 'Nginx: porta 80*', 'Frontend Zabbix*']
+            primary_label_type: 0
+            primary_label: '{HOST.NAME}'
+            secondary_label_type: 0
+            secondary_label: '{ITEM.NAME}'
+            thresholds.0.color: 'E45959'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: '59DB8F'
+            thresholds.1.threshold: '1'
+        - type: item
+          name: 'Grupo edge'
+          x: 48
+          y: 3
+          width: 12
+          height: 3
+          fields:
+            itemid: [{item: [monitor, 'ca6.group.up[edge]']}]
+            show: [1, 2]          # description + value
+            description: 'agentes UP'
+            decimal_places: 0
+            thresholds.0.color: 'E45959'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: '59DB8F'
+            thresholds.1.threshold: '99.9'
+        - type: item
+          name: 'Grupo backend'
+          x: 60
+          y: 3
+          width: 12
+          height: 3
+          fields:
+            itemid: [{item: [monitor, 'ca6.group.up[backend]']}]
+            show: [1, 2]          # description + value
+            description: 'agentes UP'
+            decimal_places: 0
+            thresholds.0.color: 'E45959'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: '59DB8F'
+            thresholds.1.threshold: '99.9'
+        - type: item
+          name: 'Grupo data'
+          x: 48
+          y: 6
+          width: 12
+          height: 3
+          fields:
+            itemid: [{item: [monitor, 'ca6.group.up[data]']}]
+            show: [1, 2]          # description + value
+            description: 'agentes UP'
+            decimal_places: 0
+            thresholds.0.color: 'E45959'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: '59DB8F'
+            thresholds.1.threshold: '99.9'
+        - type: item
+          name: 'Grupo observability'
+          x: 60
+          y: 6
+          width: 12
+          height: 3
+          fields:
+            itemid: [{item: [monitor, 'ca6.group.up[observability]']}]
+            show: [1, 2]          # description + value
+            description: 'agentes UP'
+            decimal_places: 0
+            thresholds.0.color: 'E45959'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: '59DB8F'
+            thresholds.1.threshold: '99.9'
+        - type: problems
+          name: 'Alertas ativos (problemas)'
+          x: 0
+          y: 9
+          width: 72
+          height: 6
+          fields:
+            groupids: [{group: CA6}]
+            show_tags: 3
+            tag_priority: 'severity,alert,service'
+            show_opdata: 1
+            show_timeline: 1
+            show_lines: 15
+
+    # ================================================================ 2. application: requests, errors, duration (RED)
+    - name: 'Aplicação (RED)'
+      widgets:
+        - type: graph
+          name: 'Débito de pedidos HTTP (req/s)'
+          x: 0
+          y: 0
+          width: 24
+          height: 5
+          fields:
+            source_type: 1        # simple graph of one item
+            itemid: [{item: [app, bookstore.http.requests.rate]}]
+        - type: graph
+          name: 'Taxa de erros HTTP 5xx (%) — alerta a 5%'
+          x: 24
+          y: 0
+          width: 24
+          height: 5
+          fields:
+            source_type: 1
+            itemid: [{item: [app, bookstore.http.errors.ratio]}]
+        - type: graph
+          name: 'Latência HTTP média (s) — alerta a 0,5 s'
+          x: 48
+          y: 0
+          width: 24
+          height: 5
+          fields:
+            source_type: 1
+            itemid: [{item: [app, bookstore.http.latency.avg]}]
+        - type: graph
+          name: 'Pool de ligações à BD (HikariCP: active / idle / pending)'
+          x: 0
+          y: 5
+          width: 24
+          height: 5
+          fields:
+            source_type: 0        # graph defined in the template
+            graphid: [{graph: [app, 'Bookstore: pool de ligações à BD (HikariCP)']}]
+        - type: graph
+          name: 'Encomendas criadas por minuto'
+          x: 24
+          y: 5
+          width: 24
+          height: 5
+          fields:
+            source_type: 1
+            itemid: [{item: [app, bookstore.orders.rate]}]
+        - type: item
+          name: 'Livros no catálogo'
+          x: 48
+          y: 5
+          width: 12
+          height: 5
+          fields:
+            itemid: [{item: [app, bookstore.catalog.books]}]
+            show: [1, 2]
+            description: 'gauge bookstore_catalog_books'
+            decimal_places: 0
+        - type: item
+          name: 'Heap da JVM'
+          x: 60
+          y: 5
+          width: 12
+          height: 5
+          fields:
+            itemid: [{item: [app, bookstore.jvm.heap.utilization]}]
+            show: [1, 2]
+            description: 'usado / máximo (alerta a 90%)'
+            decimal_places: 1
+            thresholds.0.color: '59DB8F'
+            thresholds.0.threshold: '0'
+            thresholds.1.color: 'E45959'
+            thresholds.1.threshold: '90'
+        - type: graph
+          name: 'Tempo em garbage collection (s/s)'
+          x: 0
+          y: 10
+          width: 24
+          height: 4
+          fields:
+            source_type: 1
+            itemid: [{item: [app, bookstore.jvm.gc.rate]}]
+        - type: graph
+          name: 'Threads da JVM'
+          x: 24
+          y: 10
+          width: 24
+          height: 4
+          fields:
+            source_type: 1
+            itemid: [{item: [app, bookstore.jvm.threads]}]
+        - type: problems
+          name: 'Problemas do serviço bookstore (tag service=bookstore)'
+          x: 48
+          y: 10
+          width: 24
+          height: 4
+          fields:
+            groupids: [{group: CA6}]
+            tags.0.tag: service
+            tags.0.operator: 1    # equals
+            tags.0.value: bookstore
+            show_tags: 1
+            show_lines: 5
+
+    # ================================================================ 3. infrastructure: resource utilisation of the VMs (USE)
+    - name: 'Infraestrutura (USE)'
+      widgets:
+        - type: tophosts
+          name: 'Recursos por VM'
+          x: 0
+          y: 0
+          width: 72
+          height: 5
+          fields:
+            groupids: [{group: CA6}]
+            columns.0.name: 'VM'
+            columns.0.data: 2         # host name
+            columns.0.base_color: ''
+            columns.1.name: 'Agente'
+            columns.1.data: 1         # item value
+            columns.1.item: 'Agente Zabbix disponível'
+            columns.1.aggregate_function: 0
+            columns.1.display: 1      # as is
+            columns.1.history: 1
+            columns.1.base_color: ''
+            columns.1.thresholds.0.color: 'E45959'
+            columns.1.thresholds.0.threshold: '0'
+            columns.1.thresholds.1.color: '59DB8F'
+            columns.1.thresholds.1.threshold: '1'
+            columns.2.name: 'CPU'
+            columns.2.data: 1
+            columns.2.item: 'Utilização de CPU'
+            columns.2.aggregate_function: 0
+            columns.2.display: 2      # bar
+            columns.2.min: '0'
+            columns.2.max: '100'
+            columns.2.decimal_places: 1
+            columns.2.history: 1
+            columns.2.base_color: '80CBC4'
+            columns.2.thresholds.0.color: 'FFB74D'
+            columns.2.thresholds.0.threshold: '80'
+            columns.2.thresholds.1.color: 'E45959'
+            columns.2.thresholds.1.threshold: '95'
+            columns.3.name: 'Memória'
+            columns.3.data: 1
+            columns.3.item: 'Utilização de memória'
+            columns.3.aggregate_function: 0
+            columns.3.display: 2
+            columns.3.min: '0'
+            columns.3.max: '100'
+            columns.3.decimal_places: 1
+            columns.3.history: 1
+            columns.3.base_color: '80CBC4'
+            columns.3.thresholds.0.color: 'E45959'
+            columns.3.thresholds.0.threshold: '90'
+            columns.4.name: 'Disco (/)'
+            columns.4.data: 1
+            columns.4.item: 'Utilização do disco (/)'
+            columns.4.aggregate_function: 0
+            columns.4.display: 2
+            columns.4.min: '0'
+            columns.4.max: '100'
+            columns.4.decimal_places: 1
+            columns.4.history: 1
+            columns.4.base_color: '80CBC4'
+            columns.4.thresholds.0.color: 'FFB74D'
+            columns.4.thresholds.0.threshold: '70'
+            columns.4.thresholds.1.color: 'E45959'
+            columns.4.thresholds.1.threshold: '85'
+            column: 2                 # order by CPU
+            order: 2                  # top N
+            show_lines: 10
+        - type: svggraph
+          name: 'Utilização de CPU por VM (%) — alerta a 80%'
+          x: 0
+          y: 5
+          width: 36
+          height: 6
+          fields:
+            ds.0.dataset_type: 1
+            ds.0.hosts.0: '*'
+            ds.0.items.0: 'Utilização de CPU'
+            ds.0.color: 'FF465C'
+            ds.0.type: 0
+            ds.0.width: 2
+            ds.0.transparency: 5
+            ds.0.fill: 1
+            ds.0.axisy: 0
+            ds.0.timeshift: ''
+            ds.0.aggregate_function: 0
+            ds.0.stacked: 0
+            ds.0.missingdatafunc: 0
+            ds.0.approximation: 2
+            ds.0.data_set_label: ''
+            lefty_min: '0'
+            lefty_max: '100'
+            legend_statistic: 1
+            legend_lines: 4
+        - type: svggraph
+          name: 'Utilização de memória por VM (%) — alerta a 90%'
+          x: 36
+          y: 5
+          width: 36
+          height: 6
+          fields:
+            ds.0.dataset_type: 1
+            ds.0.hosts.0: '*'
+            ds.0.items.0: 'Utilização de memória'
+            ds.0.color: '2AB5FF'
+            ds.0.type: 0
+            ds.0.width: 2
+            ds.0.transparency: 5
+            ds.0.fill: 1
+            ds.0.axisy: 0
+            ds.0.timeshift: ''
+            ds.0.aggregate_function: 0
+            ds.0.stacked: 0
+            ds.0.missingdatafunc: 0
+            ds.0.approximation: 2
+            ds.0.data_set_label: ''
+            lefty_min: '0'
+            lefty_max: '100'
+            legend_statistic: 1
+            legend_lines: 4
+        - type: svggraph
+          name: 'Tráfego de rede recebido por VM'
+          x: 0
+          y: 11
+          width: 72
+          height: 5
+          fields:
+            ds.0.dataset_type: 1
+            ds.0.hosts.0: '*'
+            ds.0.items.0: 'Interface *: tráfego recebido'
+            ds.0.color: '0EC9AC'
+            ds.0.type: 0
+            ds.0.width: 2
+            ds.0.transparency: 5
+            ds.0.fill: 1
+            ds.0.axisy: 0
+            ds.0.timeshift: ''
+            ds.0.aggregate_function: 0
+            ds.0.stacked: 0
+            ds.0.missingdatafunc: 0
+            ds.0.approximation: 2
+            ds.0.data_set_label: ''
+            legend_statistic: 1
+            legend_lines: 4
+
+    # ================================================================ 4. drill-down: group -> VM (host navigator drives the other widgets)
+    - name: 'Drill-down por VM'
+      widgets:
+        - type: hostnavigator
+          name: 'Grupos e VMs (clicar numa VM filtra os outros widgets)'
+          x: 0
+          y: 0
+          width: 16
+          height: 12
+          fields:
+            reference: CANAV
+            groupids: [{group: CA6/edge}, {group: CA6/backend}, {group: CA6/data}, {group: CA6/observability}]
+            group_by.0.attribute: 0   # group the hosts by host group
+            problems: 0               # show all problems
+        - type: item
+          name: 'CPU'
+          x: 16
+          y: 0
+          width: 14
+          height: 3
+          fields:
+            itemid: [{item: [app, ca6.cpu.utilization]}]
+            override_hostid._reference: CANAV._hostid
+            show: [1, 2]
+            decimal_places: 1
+        - type: item
+          name: 'Memória'
+          x: 30
+          y: 0
+          width: 14
+          height: 3
+          fields:
+            itemid: [{item: [app, ca6.memory.utilization]}]
+            override_hostid._reference: CANAV._hostid
+            show: [1, 2]
+            decimal_places: 1
+        - type: item
+          name: 'Disco (/)'
+          x: 44
+          y: 0
+          width: 14
+          height: 3
+          fields:
+            itemid: [{item: [app, 'vfs.fs.size[/,pused]']}]
+            override_hostid._reference: CANAV._hostid
+            show: [1, 2]
+            decimal_places: 1
+        - type: item
+          name: 'Agente'
+          x: 58
+          y: 0
+          width: 14
+          height: 3
+          fields:
+            itemid: [{item: [app, 'zabbix[host,active_agent,available]']}]
+            override_hostid._reference: CANAV._hostid
+            show: [1, 2]
+        - type: graph
+          name: 'CPU e memória da VM selecionada'
+          x: 16
+          y: 3
+          width: 28
+          height: 5
+          fields:
+            source_type: 0
+            graphid: [{graph: [app, 'CPU e memória (%)']}]
+            override_hostid._reference: CANAV._hostid
+        - type: graph
+          name: 'Disco e load average da VM selecionada'
+          x: 44
+          y: 3
+          width: 28
+          height: 5
+          fields:
+            source_type: 0
+            graphid: [{graph: [app, 'Disco (%) e load average']}]
+            override_hostid._reference: CANAV._hostid
+        - type: problems
+          name: 'Problemas da VM selecionada'
+          x: 16
+          y: 8
+          width: 56
+          height: 4
+          fields:
+            hostids._reference: CANAV._hostids
+            show_tags: 3
+            show_opdata: 1
+            show_lines: 10

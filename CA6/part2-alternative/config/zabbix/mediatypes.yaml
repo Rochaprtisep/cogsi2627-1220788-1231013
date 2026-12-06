@@ -1,0 +1,77 @@
+# CA6 - Alternative solution: notification channel (native Zabbix 7.0 export format), imported by
+# provision/zabbix-config.py with configuration.import.
+# A webhook media type that POSTs a small JSON document to the local alert-logger (127.0.0.1:5001),
+# which writes it to the journal - the same idea as the Alertmanager webhook receiver of Part 2.
+# The URL comes from the user media ({ALERT.SENDTO}): .../critical or .../warning (see setup.yaml).
+zabbix_export:
+  version: '7.0'
+  media_types:
+    - name: 'CA6 alert-logger webhook'
+      type: WEBHOOK
+      description: 'CA6: sends every notification to the local alert-logger (journalctl -u alert-logger -f).'
+      parameters:
+        - name: url
+          value: '{ALERT.SENDTO}'
+        - name: event_status
+          value: '{EVENT.STATUS}'
+        - name: event_value
+          value: '{EVENT.VALUE}'
+        - name: event_severity
+          value: '{EVENT.SEVERITY}'
+        - name: event_name
+          value: '{EVENT.NAME}'
+        - name: event_id
+          value: '{EVENT.ID}'
+        - name: event_tags
+          value: '{EVENT.TAGS}'
+        - name: event_opdata
+          value: '{EVENT.OPDATA}'
+        - name: event_time
+          value: '{EVENT.DATE} {EVENT.TIME}'
+        - name: event_duration
+          value: '{EVENT.DURATION}'
+        - name: escalation_step
+          value: '{ESC.HISTORY}'
+        - name: host_name
+          value: '{HOST.NAME}'
+        - name: host_groups
+          value: '{TRIGGER.HOSTGROUP.NAME}'
+        - name: action_name
+          value: '{ACTION.NAME}'
+      script: |
+        var p = JSON.parse(value);
+        var resolved = (p.event_value === '0' || p.event_status === 'RESOLVED');
+        var body = {
+            status: resolved ? 'resolved' : 'firing',
+            severity: p.event_severity,
+            alert: p.event_name,
+            host: p.host_name,
+            groups: p.host_groups,
+            tags: p.event_tags,
+            opdata: p.event_opdata,
+            started: p.event_time,
+            duration: p.event_duration,
+            action: p.action_name,
+            eventid: p.event_id
+        };
+        var req = new HttpRequest();
+        req.addHeader('Content-Type: application/json');
+        req.post(p.url, JSON.stringify(body));
+        if (req.getStatus() !== 200) {
+            throw 'alert-logger answered HTTP ' + req.getStatus();
+        }
+        return 'OK';
+      timeout: 10s
+      message_templates:
+        - event_source: TRIGGERS
+          operation_mode: PROBLEM
+          subject: '[{EVENT.SEVERITY}] {EVENT.NAME}'
+          message: '{HOST.NAME}: {EVENT.NAME} ({EVENT.OPDATA})'
+        - event_source: TRIGGERS
+          operation_mode: RECOVERY
+          subject: '[RESOLVED] {EVENT.NAME}'
+          message: '{HOST.NAME}: {EVENT.NAME} resolvido ao fim de {EVENT.DURATION}'
+        - event_source: TRIGGERS
+          operation_mode: UPDATE
+          subject: '[UPDATE] {EVENT.NAME}'
+          message: '{USER.FULLNAME} {EVENT.UPDATE.ACTION} {EVENT.NAME}'

@@ -1,0 +1,182 @@
+# -*- mode: ruby -*-
+# CA6 - Alternative solution: the Part 2 requirements implemented with Zabbix 7.0 LTS
+# (no Prometheus, no Alertmanager, no Grafana).
+#   db      -> H2 in server (TCP) mode                                         + zabbix-agent2
+#   app     -> Spring Boot (Bookstore) with Actuator + Micrometer               + zabbix-agent2
+#   proxy   -> Nginx reverse proxy, the only entry point from the host          + zabbix-agent2
+#   monitor -> Zabbix server + PostgreSQL + Zabbix frontend (Nginx/PHP)         + zabbix-agent2
+# The application VMs (db, app, proxy) are the same as in Part 1/Part 2: only the monitoring changes.
+# Same IPs as Part 1 and Part 2: only one of the three environments can run at a time.
+require "fileutils"
+require "securerandom"
+
+BOX_NAME    = "bento/ubuntu-24.04"
+BOX_VERSION = "202510.26.0"   # same pinned version as CA2
+
+# 192.168.56.1x is used by CA2 and .2x/.3x by CA5, so CA6 uses .4x
+DB_IP      = "192.168.56.41"
+APP_IP     = "192.168.56.42"
+PROXY_IP   = "192.168.56.43"
+MONITOR_IP = "192.168.56.44"
+
+H2_PORT    = "9092"
+H2_VERSION = ENV.fetch("H2_VERSION", "2.3.232")   # must match the H2 driver used by the Bookstore
+DB_USER    = ENV.fetch("DB_USER", "bookstore")
+
+ROOT        = File.dirname(File.expand_path(__FILE__))
+KEYS_DIR    = File.join(ROOT, "keys")
+SECRETS_DIR = File.join(ROOT, "secrets")
+VMS         = %w[db app proxy monitor]
+
+# Host environment variables decide which provisioning steps run
+def flag(name, default = "true")
+  ENV.fetch(name, default).to_s.downcase
+end
+
+# Reads a secret from secrets/<name>, generating it the first time (never committed, see .gitignore)
+def secret(name, length)
+  file = File.join(SECRETS_DIR, name)
+  File.write(file, SecureRandom.alphanumeric(length)) unless File.exist?(file)
+  File.read(file).strip
+end
+
+# --- Generated once on the host and never committed (see .gitignore) ---
+FileUtils.mkdir_p([KEYS_DIR, SECRETS_DIR])
+VMS.each do |name|
+  key = File.join(KEYS_DIR, "#{name}_ed25519")
+  next if File.exist?(key)
+  system("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "cogsi-ca6-alt-#{name}", "-f", key) ||
+    abort("[Vagrantfile] ssh-keygen falhou para '#{name}'.")
+end
+DB_PASSWORD       = ENV.fetch("DB_PASSWORD", secret("db_password", 24))
+# Zabbix: password of the "zabbix" PostgreSQL role and of the frontend/API "Admin" user
+ZABBIX_DB_PASSWORD = ENV.fetch("ZABBIX_DB_PASSWORD", secret("zabbix_db_password", 24))
+ZABBIX_PASSWORD    = ENV.fetch("ZABBIX_PASSWORD", secret("zabbix_admin_password", 20))
+
+# Vagrant's public "insecure" keys. Only needed on the very first boot, before our key is installed.
+INSECURE_KEYS = Dir.glob(File.join(Vagrant.user_data_path.to_s, "insecure_private_key{,s/*}"))
+                   .reject { |f| f.end_with?(".pub") }
+warn "[Vagrantfile] Chaves 'insecure' do Vagrant nao encontradas: VMs novas nao vao aceitar SSH." if INSECURE_KEYS.empty?
+
+# Each VM trusts only its own key: the first provisioner replaces authorized_keys
+def custom_ssh(node, name)
+  node.ssh.insert_key       = false
+  node.ssh.private_key_path = [File.join(KEYS_DIR, "#{name}_ed25519")] + INSECURE_KEYS
+  node.vm.provision "ssh-key", type: "file",
+    source: File.join(KEYS_DIR, "#{name}_ed25519.pub"),
+    destination: "/home/vagrant/.ssh/authorized_keys"
+end
+
+# Infrastructure monitoring (replaces node_exporter): Zabbix agent 2 in ACTIVE mode on every VM.
+# The agent connects to the Zabbix server (monitor:10051) and registers itself (autoregistration);
+# HostMetadata tells the server which host group and templates to give it (config/zabbix/setup.yaml).
+def zabbix_agent(node, name, ip, group)
+  node.vm.provision "zabbix-agent", type: "shell", path: "provision/zabbix-agent.sh", env: {
+    "MONITOR_IP"     => MONITOR_IP,
+    "AGENT_HOSTNAME" => name,
+    "AGENT_IP"       => ip,
+    "AGENT_METADATA" => "ca6 group=#{group} role=#{name}",
+  }
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box              = BOX_NAME
+  config.vm.box_version      = BOX_VERSION
+  config.vm.box_check_update = false
+
+  # ---------------------------------------------------------------- db
+  config.vm.define "db" do |db|
+    db.vm.hostname = "db"
+    db.vm.network "private_network", ip: DB_IP
+    db.vm.synced_folder ".", "/vagrant", disabled: true   # isolated: does not see the project files
+    db.vm.provider "virtualbox" do |vb|
+      vb.name   = "cogsi-ca6-alt-db"
+      vb.memory = 1024
+      vb.cpus   = 1
+    end
+    custom_ssh(db, "db")
+    db.vm.provision "db", type: "shell", path: "provision/db.sh", env: {
+      "H2_VERSION"  => H2_VERSION,
+      "H2_PORT"     => H2_PORT,
+      "DB_USER"     => DB_USER,
+      "DB_PASSWORD" => DB_PASSWORD,
+      "APP_IP"      => APP_IP,
+    }
+    zabbix_agent(db, "db", DB_IP, "data")
+  end
+
+  # ---------------------------------------------------------------- app
+  config.vm.define "app" do |app|
+    app.vm.hostname = "app"
+    app.vm.network "private_network", ip: APP_IP
+    # Whole CA6 folder, read-only use: the Bookstore source code is built from here
+    app.vm.synced_folder "..", "/ca6"
+    app.vm.provider "virtualbox" do |vb|
+      vb.name   = "cogsi-ca6-alt-app"
+      vb.memory = 2048
+      # 1 vCPU: with Hyper-V active on the Windows host (Docker/WSL), VirtualBox runs in NEM mode
+      # and multi-CPU guests hang during boot ("Loading essential drivers")
+      vb.cpus   = 1
+    end
+    custom_ssh(app, "app")
+    # MONITOR_IP: the Zabbix server reads /actuator/prometheus directly (HTTP agent item), as Prometheus did
+    app.vm.provision "app-setup", type: "shell", path: "provision/app-setup.sh", env: {
+      "PROXY_IP"   => PROXY_IP,
+      "MONITOR_IP" => MONITOR_IP,
+    }
+    app.vm.provision "app-build", type: "shell", path: "provision/app-build.sh", privileged: false, env: {
+      "BUILD_APPS" => flag("BUILD_APPS"),
+    }
+    app.vm.provision "app-deploy", type: "shell", path: "provision/app-deploy.sh", env: {
+      "START_APPS"  => flag("START_APPS"),
+      "DB_IP"       => DB_IP,
+      "H2_PORT"     => H2_PORT,
+      "DB_USER"     => DB_USER,
+      "DB_PASSWORD" => DB_PASSWORD,
+    }
+    zabbix_agent(app, "app", APP_IP, "backend")
+  end
+
+  # ---------------------------------------------------------------- proxy
+  config.vm.define "proxy" do |proxy|
+    proxy.vm.hostname = "proxy"
+    proxy.vm.network "private_network", ip: PROXY_IP
+    proxy.vm.network "forwarded_port", guest: 80, host: 8080, host_ip: "127.0.0.1"
+    proxy.vm.provider "virtualbox" do |vb|
+      vb.name   = "cogsi-ca6-alt-proxy"
+      vb.memory = 512
+      vb.cpus   = 1
+    end
+    custom_ssh(proxy, "proxy")
+    proxy.vm.provision "proxy", type: "shell", path: "provision/proxy.sh", env: {
+      "APP_IP" => APP_IP,
+    }
+    zabbix_agent(proxy, "proxy", PROXY_IP, "edge")
+  end
+
+  # ---------------------------------------------------------------- monitor
+  # Dedicated VM for the observability stack. Defined last: the agents of the other VMs are already
+  # running (and retrying) when the Zabbix server starts, so they register as soon as it is ready.
+  config.vm.define "monitor" do |monitor|
+    monitor.vm.hostname = "monitor"
+    monitor.vm.network "private_network", ip: MONITOR_IP
+    monitor.vm.network "forwarded_port", guest: 80, host: 8081, host_ip: "127.0.0.1"   # Zabbix frontend
+    monitor.vm.provider "virtualbox" do |vb|
+      vb.name   = "cogsi-ca6-alt-monitor"
+      vb.memory = 2560   # Zabbix server + PostgreSQL + Nginx/PHP-FPM (heavier than Prometheus + Grafana)
+      vb.cpus   = 1
+    end
+    custom_ssh(monitor, "monitor")
+    # 1) Zabbix server, PostgreSQL and frontend
+    monitor.vm.provision "zabbix-server", type: "shell", path: "provision/zabbix-server.sh", env: {
+      "ZABBIX_DB_PASSWORD" => ZABBIX_DB_PASSWORD,
+      "AGENT_IPS"          => [DB_IP, APP_IP, PROXY_IP].join(" "),
+    }
+    # 2) The monitor monitors itself too
+    zabbix_agent(monitor, "monitor", MONITOR_IP, "observability")
+    # 3) Monitoring configuration as code (config/zabbix) applied through the Zabbix API, then validated
+    monitor.vm.provision "zabbix-config", type: "shell", path: "provision/zabbix-config.sh", env: {
+      "ZABBIX_PASSWORD" => ZABBIX_PASSWORD,
+    }
+  end
+end

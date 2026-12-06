@@ -1,0 +1,1044 @@
+# CA6 - Alternative solution: Zabbix templates (native Zabbix 7.0 export format).
+# Imported by provision/zabbix-config.py with configuration.import (createMissing + updateExisting),
+# so this file - not the database - is the source of truth. It can be re-exported from the frontend
+# (Data collection > Templates > Export) after a change made in the UI.
+#
+# Mapping to the base solution (Part 2):
+#   node_exporter + job "node"           -> template "CA6 Linux host"        (Zabbix agent 2, active checks)
+#   job "bookstore" (/actuator/prometheus)-> template "CA6 Bookstore"         (HTTP agent master item + dependent items)
+#   recording rules (rate)               -> CHANGE_PER_SECOND preprocessing   (e.g. bookstore.http.requests.rate)
+#   recording rules (ratios/aggregation) -> CALCULATED items                  (here and in "CA6 Aggregates")
+#   alerting rules (expr + for + labels) -> triggers (expression with a time window + severity + tags)
+#   inhibition (Alertmanager)            -> trigger dependencies
+# Severities: critical -> HIGH, warning -> WARNING (the "severity" tag keeps the base naming).
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 7ea44bb226494ee9be49d20836ef37f9
+      name: Templates/CA6
+  templates:
+    # ======================================================================= infrastructure (every VM)
+    - uuid: 1de08108e3d448d89c682f3fd2cabb41
+      template: 'CA6 Linux host'
+      name: 'CA6 Linux host'
+      description: 'CA6: host metrics of every VM collected by Zabbix agent 2 in active mode (replaces node_exporter).'
+      groups:
+        - name: Templates/CA6
+      tags:
+        - tag: tier
+          value: infrastructure
+        - tag: service
+          value: node
+      macros:
+        - macro: '{$AGENT.NODATA}'
+          value: 2m
+          description: 'HostDown: time without agent data (base: for 2m)'
+        - macro: '{$CPU.UTIL.WARN}'
+          value: '80'
+          description: 'HighCpuUsage threshold (%)'
+        - macro: '{$MEMORY.UTIL.WARN}'
+          value: '90'
+          description: 'HighMemoryUsage threshold (%)'
+        - macro: '{$FS.PUSED.WARN}'
+          value: '85'
+          description: 'DiskAlmostFull threshold (%)'
+      valuemaps:
+        - uuid: 51a6342d969f48728da3c80d1d696752
+          name: 'CA6 UP/DOWN'
+          mappings:
+            - value: '0'
+              newvalue: DOWN
+            - value: '1'
+              newvalue: UP
+      items:
+        - uuid: b991d9f384b840d7a15367564d6e6d10
+          name: 'Agente Zabbix: ping'
+          type: ZABBIX_ACTIVE
+          key: agent.ping
+          delay: 30s
+          description: 'Always 1 while the agent sends data. HostDown uses nodata() on this item.'
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          tags:
+            - tag: component
+              value: availability
+          triggers:
+            - uuid: 4f42e6d310304a31873c268b29005afe
+              expression: 'nodata(/CA6 Linux host/agent.ping,{$AGENT.NODATA})=1'
+              name: 'HostDown: VM {HOST.NAME} não responde'
+              priority: HIGH
+              description: 'O agente Zabbix de {HOST.NAME} não envia dados há mais de {$AGENT.NODATA}: a VM pode estar desligada ou sem rede.'
+              tags:
+                - tag: alert
+                  value: HostDown
+                - tag: scope
+                  value: availability
+                - tag: severity
+                  value: critical
+        - uuid: 57195bbfb5e1458f93ab27186f4d5cb1
+          name: 'Agente Zabbix disponível'
+          type: INTERNAL
+          key: 'zabbix[host,active_agent,available]'
+          delay: 30s
+          description: 'Availability of the active agent computed by the server (1 = UP, 0 = DOWN/unknown). Equivalent of the "up" metric; used by the aggregations in "CA6 Aggregates" and by the dashboard.'
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - 'return value == 1 ? 1 : 0;'
+          tags:
+            - tag: component
+              value: availability
+        - uuid: 17e0910d5e574479b29180c85f2d2cc1
+          name: 'CPU idle'
+          type: ZABBIX_ACTIVE
+          key: 'system.cpu.util[,idle]'
+          delay: 15s
+          value_type: FLOAT
+          units: '%'
+          tags:
+            - tag: component
+              value: cpu
+        - uuid: f0dd0bacd771442bb4a5a78233147c4b
+          name: 'Utilização de CPU'
+          type: DEPENDENT
+          key: ca6.cpu.utilization
+          delay: '0'
+          value_type: FLOAT
+          units: '%'
+          description: 'Recording-rule equivalent of instance:node_cpu_utilisation:ratio (100 - idle).'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - 'return 100 - value;'
+          master_item:
+            key: 'system.cpu.util[,idle]'
+          tags:
+            - tag: component
+              value: cpu
+          triggers:
+            - uuid: 886f49e96d7a49d2ba9ea25150980f96
+              expression: 'min(/CA6 Linux host/ca6.cpu.utilization,2m)>{$CPU.UTIL.WARN}'
+              name: 'HighCpuUsage: CPU elevado em {HOST.NAME}'
+              opdata: 'CPU: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'CPU acima de {$CPU.UTIL.WARN}% durante 2 minutos (picos curtos de GC/arranque são ignorados).'
+              tags:
+                - tag: alert
+                  value: HighCpuUsage
+                - tag: scope
+                  value: performance
+                - tag: severity
+                  value: warning
+        - uuid: 20fb88217dc948deadd5062e042e95f9
+          name: 'Memória disponível'
+          type: ZABBIX_ACTIVE
+          key: 'vm.memory.size[pavailable]'
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          tags:
+            - tag: component
+              value: memory
+        - uuid: 896b70f101c844a19a89907123bab6c8
+          name: 'Utilização de memória'
+          type: DEPENDENT
+          key: ca6.memory.utilization
+          delay: '0'
+          value_type: FLOAT
+          units: '%'
+          description: 'Recording-rule equivalent of instance:node_memory_utilisation:ratio (100 - MemAvailable%).'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - 'return 100 - value;'
+          master_item:
+            key: 'vm.memory.size[pavailable]'
+          tags:
+            - tag: component
+              value: memory
+          triggers:
+            - uuid: 7625c0055cda43a8a90e46e6f5b98312
+              expression: 'min(/CA6 Linux host/ca6.memory.utilization,5m)>{$MEMORY.UTIL.WARN}'
+              name: 'HighMemoryUsage: memória elevada em {HOST.NAME}'
+              opdata: 'Memória: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Memória acima de {$MEMORY.UTIL.WARN}% durante 5 minutos.'
+              tags:
+                - tag: alert
+                  value: HighMemoryUsage
+                - tag: scope
+                  value: capacity
+                - tag: severity
+                  value: warning
+        - uuid: c377d886d5d84ce39ab054d332e600d6
+          name: 'Utilização do disco (/)'
+          type: ZABBIX_ACTIVE
+          key: 'vfs.fs.size[/,pused]'
+          delay: 1m
+          value_type: FLOAT
+          units: '%'
+          tags:
+            - tag: component
+              value: storage
+          triggers:
+            - uuid: 8851aa121ab94e21ad36962cc43fd364
+              expression: 'min(/CA6 Linux host/vfs.fs.size[/,pused],10m)>{$FS.PUSED.WARN}'
+              name: 'DiskAlmostFull: disco quase cheio em {HOST.NAME}'
+              opdata: 'Disco: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'O sistema de ficheiros / está acima de {$FS.PUSED.WARN}% há 10 minutos.'
+              tags:
+                - tag: alert
+                  value: DiskAlmostFull
+                - tag: scope
+                  value: capacity
+                - tag: severity
+                  value: warning
+        - uuid: 95450b3b84ae44979387cd2f466d8110
+          name: 'Load average (1m)'
+          type: ZABBIX_ACTIVE
+          key: 'system.cpu.load[all,avg1]'
+          delay: 30s
+          value_type: FLOAT
+          tags:
+            - tag: component
+              value: cpu
+      discovery_rules:
+        - uuid: 8989c748ebdf41d6be6cfc2f17cdc979
+          name: 'Interfaces de rede'
+          type: ZABBIX_ACTIVE
+          key: net.if.discovery
+          delay: 10m
+          filter:
+            conditions:
+              - macro: '{#IFNAME}'
+                value: '^(lo|docker.*|veth.*)$'
+                operator: NOT_MATCHES_REGEX
+                formulaid: A
+          lifetime: 1d
+          item_prototypes:
+            - uuid: 136b5bdb29794b7eba805f23e856a9cf
+              name: 'Interface {#IFNAME}: tráfego recebido'
+              type: ZABBIX_ACTIVE
+              key: 'net.if.in["{#IFNAME}"]'
+              delay: 30s
+              units: bps
+              preprocessing:
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+                - type: MULTIPLIER
+                  parameters:
+                    - '8'
+              tags:
+                - tag: component
+                  value: network
+            - uuid: 496570c688d44cb5996831cb58518b22
+              name: 'Interface {#IFNAME}: tráfego enviado'
+              type: ZABBIX_ACTIVE
+              key: 'net.if.out["{#IFNAME}"]'
+              delay: 30s
+              units: bps
+              preprocessing:
+                - type: CHANGE_PER_SECOND
+                  parameters:
+                    - ''
+                - type: MULTIPLIER
+                  parameters:
+                    - '8'
+              tags:
+                - tag: component
+                  value: network
+      dashboards:
+        # Template dashboard: appears in every host linked to the template (Monitoring > Hosts > Dashboards),
+        # i.e. the instance-level view of the drill-down
+        - uuid: c272a376dfb44ff7b73b3ec6702af64b
+          name: 'CA6 - Recursos da VM'
+          pages:
+            - name: 'Recursos (USE)'
+              widgets:
+                - type: graph
+                  name: 'CPU e memória'
+                  width: '36'
+                  height: '5'
+                  fields:
+                    - type: GRAPH
+                      name: graphid.0
+                      value:
+                        host: 'CA6 Linux host'
+                        name: 'CPU e memória (%)'
+                    - type: STRING
+                      name: reference
+                      value: CAAAA
+                - type: graph
+                  name: 'Disco e load'
+                  x: '36'
+                  width: '36'
+                  height: '5'
+                  fields:
+                    - type: GRAPH
+                      name: graphid.0
+                      value:
+                        host: 'CA6 Linux host'
+                        name: 'Disco (%) e load average'
+                    - type: STRING
+                      name: reference
+                      value: CAAAB
+
+    # ======================================================================= application (app VM)
+    - uuid: 1bb292adac4a43b7bfe512e4352a7886
+      template: 'CA6 Bookstore'
+      name: 'CA6 Bookstore'
+      description: |
+        CA6: Bookstore (Spring Boot Actuator + Micrometer). The Zabbix server reads /actuator/prometheus
+        directly on the app VM (HTTP agent master item, every 10 s) and extracts each metric with
+        "Prometheus pattern" preprocessing into dependent items. Linked to the "app" host.
+      groups:
+        - name: Templates/CA6
+      tags:
+        - tag: tier
+          value: application
+        - tag: service
+          value: bookstore
+      macros:
+        - macro: '{$BOOKSTORE.PORT}'
+          value: '8080'
+        - macro: '{$PROXY.URL}'
+          value: 'http://192.168.56.43'
+          description: 'Entry point used by the synthetic check (web scenario)'
+        - macro: '{$HTTP.ERRORS.MAX}'
+          value: '5'
+          description: 'HighHttpErrorRate threshold (% of 5xx)'
+        - macro: '{$HTTP.MIN.RATE}'
+          value: '0.1'
+          description: 'HighHttpErrorRate only with real traffic (req/s)'
+        - macro: '{$HTTP.LATENCY.MAX}'
+          value: '0.5'
+          description: 'HighRequestLatency threshold (s)'
+        - macro: '{$JVM.HEAP.MAX}'
+          value: '90'
+          description: 'JvmHeapHigh threshold (%)'
+      valuemaps:
+        - uuid: 7aab548893274765af60f0c3f088f656
+          name: 'CA6 UP/DOWN'
+          mappings:
+            - value: '0'
+              newvalue: DOWN
+            - value: '1'
+              newvalue: UP
+      items:
+        # --------------------------------------------------------------- availability ("up")
+        - uuid: 306d3600f6c2428197aa3dd457f9bbb3
+          name: 'Bookstore disponível (HTTP :8080)'
+          type: SIMPLE
+          key: 'net.tcp.service[http,,{$BOOKSTORE.PORT}]'
+          delay: 10s
+          description: 'Simple check run by the Zabbix server: 1 if the Bookstore answers HTTP on the app VM, 0 otherwise (equivalent of up{job="bookstore"}).'
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          tags:
+            - tag: component
+              value: availability
+          triggers:
+            - uuid: 2fb98c9ee6e74d0ca6f0e7f5729376c2
+              expression: 'max(/CA6 Bookstore/net.tcp.service[http,,{$BOOKSTORE.PORT}],1m)=0'
+              name: 'BookstoreDown: Bookstore indisponível em {HOST.NAME}'
+              priority: HIGH
+              description: 'O servidor Zabbix não consegue contactar o Bookstore em {HOST.CONN}:{$BOOKSTORE.PORT} há mais de 1 minuto. A aplicação está parada ou inacessível.'
+              tags:
+                - tag: alert
+                  value: BookstoreDown
+                - tag: scope
+                  value: availability
+                - tag: severity
+                  value: critical
+        # --------------------------------------------------------------- master item: the whole /actuator/prometheus page
+        - uuid: e1a0238eea2c435c940d05e5b8ade3b0
+          name: 'Bookstore: /actuator/prometheus (raw)'
+          type: HTTP_AGENT
+          key: bookstore.metrics.raw
+          delay: 10s
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          description: 'Master item: not stored (history 0), only feeds the dependent items below.'
+          timeout: 5s
+          url: 'http://{HOST.CONN}:{$BOOKSTORE.PORT}/actuator/prometheus'
+          tags:
+            - tag: component
+              value: raw
+        # --------------------------------------------------------------- RED: rate, errors, duration
+        - uuid: 85e31d56633f4088914182c68f880a05
+          name: 'Débito de pedidos HTTP'
+          type: DEPENDENT
+          key: bookstore.http.requests.rate
+          delay: '0'
+          value_type: FLOAT
+          units: req/s
+          description: 'Recording-rule equivalent of instance:http_requests:rate1m: sum of http_server_requests_seconds_count without /actuator/*, as a rate (change per second).'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'http_server_requests_seconds_count{uri!~"/actuator.*"}'
+                - function
+                - sum
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+            - type: CHANGE_PER_SECOND
+              parameters:
+                - ''
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: http
+        - uuid: 1acf90966d084227a2f09f569f867812
+          name: 'Pedidos HTTP 5xx'
+          type: DEPENDENT
+          key: bookstore.http.errors.rate
+          delay: '0'
+          value_type: FLOAT
+          units: req/s
+          description: 'Recording-rule equivalent of instance:http_requests_5xx:rate1m (0 while there was never a 5xx).'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'http_server_requests_seconds_count{uri!~"/actuator.*",status=~"5.."}'
+                - function
+                - sum
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+            - type: CHANGE_PER_SECOND
+              parameters:
+                - ''
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: http
+        - uuid: 07c6af4476c648a6954852ab46d4a63a
+          name: 'Tempo de processamento HTTP (s/s)'
+          type: DEPENDENT
+          key: bookstore.http.duration.rate
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'Seconds spent answering requests per second (sum of http_server_requests_seconds_sum as a rate). Used for the average latency.'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'http_server_requests_seconds_sum{uri!~"/actuator.*"}'
+                - function
+                - sum
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+            - type: CHANGE_PER_SECOND
+              parameters:
+                - ''
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: http
+        - uuid: 2dd260bac04d47fa85c18df5f33c715b
+          name: 'Taxa de erros HTTP 5xx'
+          type: CALCULATED
+          key: bookstore.http.errors.ratio
+          delay: 10s
+          value_type: FLOAT
+          units: '%'
+          params: '100*avg(//bookstore.http.errors.rate,1m)/(avg(//bookstore.http.requests.rate,1m)+0.000001)'
+          description: 'Recording-rule equivalent of instance:http_requests_errors:ratio1m: percentage of requests answered with 5xx in the last minute.'
+          tags:
+            - tag: component
+              value: http
+          triggers:
+            - uuid: 86c8dfa611e34b01b342fd0ba79540ee
+              expression: 'min(/CA6 Bookstore/bookstore.http.errors.ratio,1m)>{$HTTP.ERRORS.MAX} and avg(/CA6 Bookstore/bookstore.http.requests.rate,1m)>{$HTTP.MIN.RATE}'
+              name: 'HighHttpErrorRate: taxa de erros 5xx elevada no Bookstore ({HOST.NAME})'
+              opdata: 'Erros: {ITEM.LASTVALUE1}, débito: {ITEM.LASTVALUE2}'
+              priority: HIGH
+              description: 'Mais de {$HTTP.ERRORS.MAX}% dos pedidos HTTP estão a falhar com 5xx há 1 minuto (só com tráfego > {$HTTP.MIN.RATE} req/s).'
+              dependencies:
+                - name: 'BookstoreDown: Bookstore indisponível em {HOST.NAME}'
+                  expression: 'max(/CA6 Bookstore/net.tcp.service[http,,{$BOOKSTORE.PORT}],1m)=0'
+              tags:
+                - tag: alert
+                  value: HighHttpErrorRate
+                - tag: scope
+                  value: availability
+                - tag: severity
+                  value: critical
+        - uuid: 70daf32b3a394b4687c2754e8272f2a2
+          name: 'Latência HTTP média'
+          type: CALCULATED
+          key: bookstore.http.latency.avg
+          delay: 10s
+          value_type: FLOAT
+          units: s
+          params: 'avg(//bookstore.http.duration.rate,1m)/(avg(//bookstore.http.requests.rate,1m)+0.000001)'
+          description: 'Average request duration in the last minute (rate of the sum / rate of the count). Zabbix has no histogram_quantile: the p95 of the base solution is replaced by the average.'
+          tags:
+            - tag: component
+              value: http
+          triggers:
+            - uuid: 14819320ba484c34980f7e8afb0d4ab1
+              expression: 'min(/CA6 Bookstore/bookstore.http.latency.avg,2m)>{$HTTP.LATENCY.MAX}'
+              name: 'HighRequestLatency: latência elevada no Bookstore ({HOST.NAME})'
+              opdata: 'Latência média: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Os pedidos demoram em média mais de {$HTTP.LATENCY.MAX} s há 2 minutos (baseline da Parte 1: ~66 ms de p95).'
+              dependencies:
+                - name: 'BookstoreDown: Bookstore indisponível em {HOST.NAME}'
+                  expression: 'max(/CA6 Bookstore/net.tcp.service[http,,{$BOOKSTORE.PORT}],1m)=0'
+                - name: 'HighHttpErrorRate: taxa de erros 5xx elevada no Bookstore ({HOST.NAME})'
+                  expression: 'min(/CA6 Bookstore/bookstore.http.errors.ratio,1m)>{$HTTP.ERRORS.MAX} and avg(/CA6 Bookstore/bookstore.http.requests.rate,1m)>{$HTTP.MIN.RATE}'
+              tags:
+                - tag: alert
+                  value: HighRequestLatency
+                - tag: scope
+                  value: performance
+                - tag: severity
+                  value: warning
+        # --------------------------------------------------------------- business metrics (custom Micrometer meters)
+        - uuid: 382993130e5e4cc5b63b75d937ec9a47
+          name: 'Encomendas criadas por minuto'
+          type: DEPENDENT
+          key: bookstore.orders.rate
+          delay: '0'
+          value_type: FLOAT
+          units: '/min'
+          description: 'Custom Micrometer counter bookstore_orders_placed_total, as orders per minute.'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - bookstore_orders_placed_total
+                - function
+                - sum
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+            - type: CHANGE_PER_SECOND
+              parameters:
+                - ''
+            - type: MULTIPLIER
+              parameters:
+                - '60'
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: business
+        - uuid: a141c787aa5b4744828175f3716b2f30
+          name: 'Livros no catálogo'
+          type: DEPENDENT
+          key: bookstore.catalog.books
+          delay: '0'
+          value_type: FLOAT
+          description: 'Custom Micrometer gauge bookstore_catalog_books.'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - bookstore_catalog_books
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: business
+        # --------------------------------------------------------------- JVM and database connection pool
+        - uuid: 3415b38a335646e9a1913ef535a4113c
+          name: 'Heap da JVM usado'
+          type: DEPENDENT
+          key: bookstore.jvm.heap.used
+          delay: '0'
+          value_type: FLOAT
+          units: B
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'jvm_memory_used_bytes{area="heap"}'
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: jvm
+        - uuid: ad0faa45a13c42c2b41698ae604398c5
+          name: 'Heap da JVM máximo'
+          type: DEPENDENT
+          key: bookstore.jvm.heap.max
+          delay: '0'
+          value_type: FLOAT
+          units: B
+          description: 'Sum of the heap pools maximum (pools without a maximum report -1: a difference of a few bytes).'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'jvm_memory_max_bytes{area="heap"}'
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: jvm
+        - uuid: 9484a92c538941768144e34214b6c1bc
+          name: 'Heap da JVM (utilização)'
+          type: CALCULATED
+          key: bookstore.jvm.heap.utilization
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          params: '100*last(//bookstore.jvm.heap.used)/last(//bookstore.jvm.heap.max)'
+          description: 'Recording-rule equivalent of instance:jvm_heap_utilisation:ratio.'
+          tags:
+            - tag: component
+              value: jvm
+          triggers:
+            - uuid: f36ca63082774f0f8c14fd00084585f3
+              expression: 'min(/CA6 Bookstore/bookstore.jvm.heap.utilization,5m)>{$JVM.HEAP.MAX}'
+              name: 'JvmHeapHigh: heap da JVM quase cheio em {HOST.NAME}'
+              opdata: 'Heap: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Heap acima de {$JVM.HEAP.MAX}% do máximo há 5 minutos (antecipa um OutOfMemoryError).'
+              dependencies:
+                - name: 'BookstoreDown: Bookstore indisponível em {HOST.NAME}'
+                  expression: 'max(/CA6 Bookstore/net.tcp.service[http,,{$BOOKSTORE.PORT}],1m)=0'
+              tags:
+                - tag: alert
+                  value: JvmHeapHigh
+                - tag: scope
+                  value: capacity
+                - tag: severity
+                  value: warning
+        - uuid: 59209d1255ad4fe7943b647b123cbc31
+          name: 'Threads da JVM'
+          type: DEPENDENT
+          key: bookstore.jvm.threads
+          delay: '0'
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - jvm_threads_live_threads
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: jvm
+        - uuid: 3139d3f85ea34007bffd4f4e5569e6ff
+          name: 'Tempo em garbage collection (s/s)'
+          type: DEPENDENT
+          key: bookstore.jvm.gc.rate
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - jvm_gc_pause_seconds_sum
+                - function
+                - sum
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+            - type: CHANGE_PER_SECOND
+              parameters:
+                - ''
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: jvm
+        - uuid: 367102d262af4f56a8012b54584ececb
+          name: 'HikariCP: ligações ativas'
+          type: DEPENDENT
+          key: bookstore.hikaricp.active
+          delay: '0'
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - hikaricp_connections_active
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: database
+        - uuid: 273637b09e3146e3a49b4c7ad94e9587
+          name: 'HikariCP: ligações livres'
+          type: DEPENDENT
+          key: bookstore.hikaricp.idle
+          delay: '0'
+          value_type: FLOAT
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - hikaricp_connections_idle
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: database
+        - uuid: 057204fa78b741fb9fe63d4d04727b51
+          name: 'HikariCP: pedidos à espera de ligação'
+          type: DEPENDENT
+          key: bookstore.hikaricp.pending
+          delay: '0'
+          value_type: FLOAT
+          description: 'If pending rises while active does not, the database is not answering.'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - hikaricp_connections_pending
+                - function
+                - sum
+          master_item:
+            key: bookstore.metrics.raw
+          tags:
+            - tag: component
+              value: database
+      httptests:
+        # Synthetic check through the reverse proxy (what a user sees). No equivalent in the base solution.
+        - uuid: 9fdd960d236c4a29867806243f63f33d
+          name: 'Bookstore via proxy'
+          delay: 30s
+          attempts: '2'
+          tags:
+            - tag: component
+              value: synthetic
+          steps:
+            - name: 'GET /books'
+              url: '{$PROXY.URL}/books'
+              timeout: 10s
+              status_codes: '200'
+
+    # ======================================================================= database service (db VM)
+    - uuid: dd8d8b515aca4ea1bce5373769350703
+      template: 'CA6 H2 database'
+      name: 'CA6 H2 database'
+      description: 'CA6: state of the H2 server on the db VM, read locally by the agent (port and process). Linked to the "db" host.'
+      groups:
+        - name: Templates/CA6
+      tags:
+        - tag: tier
+          value: application
+        - tag: service
+          value: h2
+      valuemaps:
+        - uuid: cc10c1e037ac48e79845e500e705c7b7
+          name: 'CA6 UP/DOWN'
+          mappings:
+            - value: '0'
+              newvalue: DOWN
+            - value: '1'
+              newvalue: UP
+      items:
+        - uuid: 81a63f242edb4b2e9c022b04295d74ef
+          name: 'H2: porta 9092 à escuta'
+          type: ZABBIX_ACTIVE
+          key: 'net.tcp.listen[9092]'
+          delay: 15s
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          tags:
+            - tag: component
+              value: availability
+          triggers:
+            - uuid: 4160c074b3f14f768d18abfce8541c19
+              expression: 'max(/CA6 H2 database/net.tcp.listen[9092],1m)=0'
+              name: 'H2Down: servidor H2 parado em {HOST.NAME}'
+              priority: HIGH
+              description: 'Nenhum processo está à escuta na porta 9092 de {HOST.NAME} há 1 minuto: o serviço h2 está parado. A VM continua UP.'
+              tags:
+                - tag: alert
+                  value: H2Down
+                - tag: scope
+                  value: availability
+                - tag: severity
+                  value: critical
+        - uuid: 6553e8a5b6504045bcc8da6ff8e6f7d7
+          name: 'H2: processos do servidor'
+          type: ZABBIX_ACTIVE
+          key: 'proc.num[java,h2,,org.h2.tools.Server]'
+          delay: 30s
+          tags:
+            - tag: component
+              value: process
+
+    # ======================================================================= reverse proxy (proxy VM)
+    - uuid: c82a16066a7148a983b5b54573f5247f
+      template: 'CA6 Nginx proxy'
+      name: 'CA6 Nginx proxy'
+      description: 'CA6: state of Nginx on the proxy VM, read locally by the agent. Linked to the "proxy" host.'
+      groups:
+        - name: Templates/CA6
+      tags:
+        - tag: tier
+          value: application
+        - tag: service
+          value: nginx
+      valuemaps:
+        - uuid: edb9de06e0d04d68a8a9c35bc82efab1
+          name: 'CA6 UP/DOWN'
+          mappings:
+            - value: '0'
+              newvalue: DOWN
+            - value: '1'
+              newvalue: UP
+      items:
+        - uuid: 02ca43399f244890a3c585eb52164242
+          name: 'Nginx: porta 80 à escuta'
+          type: ZABBIX_ACTIVE
+          key: 'net.tcp.listen[80]'
+          delay: 15s
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          tags:
+            - tag: component
+              value: availability
+          triggers:
+            - uuid: 9853506d2cc749e39be703d70c6c97d6
+              expression: 'max(/CA6 Nginx proxy/net.tcp.listen[80],1m)=0'
+              name: 'NginxDown: reverse proxy parado em {HOST.NAME}'
+              priority: HIGH
+              description: 'O Nginx não está à escuta na porta 80 de {HOST.NAME} há 1 minuto: os utilizadores não chegam ao Bookstore.'
+              tags:
+                - tag: alert
+                  value: NginxDown
+                - tag: scope
+                  value: availability
+                - tag: severity
+                  value: critical
+        - uuid: d4b0f00017ca4f938893b8a49beaa8de
+          name: 'Nginx: processos'
+          type: ZABBIX_ACTIVE
+          key: 'proc.num[nginx]'
+          delay: 30s
+          tags:
+            - tag: component
+              value: process
+
+    # ======================================================================= observability stack (monitor VM)
+    - uuid: 032b4a28275c414489698eede0e26cb5
+      template: 'CA6 Zabbix stack'
+      name: 'CA6 Zabbix stack'
+      description: 'CA6: components of the observability stack on the monitor VM (frontend and database). Linked to the "monitor" host, together with the official "Zabbix server health" template.'
+      groups:
+        - name: Templates/CA6
+      tags:
+        - tag: tier
+          value: monitoring
+        - tag: service
+          value: zabbix
+      valuemaps:
+        - uuid: 62151f02f39d4558901906e5e7cf4fcf
+          name: 'CA6 UP/DOWN'
+          mappings:
+            - value: '0'
+              newvalue: DOWN
+            - value: '1'
+              newvalue: UP
+      items:
+        - uuid: ca80a72a925c4d3b89b2e581f315a694
+          name: 'Frontend Zabbix: porta 80 à escuta'
+          type: ZABBIX_ACTIVE
+          key: 'net.tcp.listen[80]'
+          delay: 30s
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          tags:
+            - tag: component
+              value: availability
+          triggers:
+            - uuid: b2fd16bf88b2402ebb98cacdd4cd36e6
+              expression: 'max(/CA6 Zabbix stack/net.tcp.listen[80],2m)=0'
+              name: 'ObservabilityComponentDown: frontend Zabbix em baixo em {HOST.NAME}'
+              priority: WARNING
+              description: 'O frontend (Nginx/PHP) não responde há 2 minutos: os alertas continuam a ser gerados, mas os dashboards não estão acessíveis.'
+              tags:
+                - tag: alert
+                  value: ObservabilityComponentDown
+                - tag: scope
+                  value: availability
+                - tag: severity
+                  value: warning
+        - uuid: cd470952793f44d4b30a445238a14a58
+          name: 'PostgreSQL: porta 5432 à escuta'
+          type: ZABBIX_ACTIVE
+          key: 'net.tcp.listen[5432]'
+          delay: 30s
+          valuemap:
+            name: 'CA6 UP/DOWN'
+          tags:
+            - tag: component
+              value: availability
+
+    # ======================================================================= aggregations (monitor VM)
+    - uuid: 1971eb523c3940509dc93699fa7209e0
+      template: 'CA6 Aggregates'
+      name: 'CA6 Aggregates'
+      description: |
+        CA6: aggregations across hosts (equivalent of the aggregation recording rules job:up:avg and
+        group:up:avg). Calculated items with foreach functions over the CA6 host groups. Linked to the
+        "monitor" host, which evaluates them.
+      groups:
+        - name: Templates/CA6
+      tags:
+        - tag: tier
+          value: monitoring
+        - tag: service
+          value: aggregates
+      items:
+        - uuid: 8f96a0ef8c1a47b7b490ea8498d227ab
+          name: 'Disponibilidade do grupo edge'
+          type: CALCULATED
+          key: 'ca6.group.up[edge]'
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          params: '100*avg(last_foreach(/*/zabbix[host,active_agent,available]?[group="CA6/edge"]))'
+          tags:
+            - tag: component
+              value: availability
+        - uuid: 2b77e84bad1e4cb58eabd97f9420f3ea
+          name: 'Disponibilidade do grupo backend'
+          type: CALCULATED
+          key: 'ca6.group.up[backend]'
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          params: '100*avg(last_foreach(/*/zabbix[host,active_agent,available]?[group="CA6/backend"]))'
+          tags:
+            - tag: component
+              value: availability
+        - uuid: e62eacd2b44347e3895a362f885b17d5
+          name: 'Disponibilidade do grupo data'
+          type: CALCULATED
+          key: 'ca6.group.up[data]'
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          params: '100*avg(last_foreach(/*/zabbix[host,active_agent,available]?[group="CA6/data"]))'
+          tags:
+            - tag: component
+              value: availability
+        - uuid: fb7bb4b2d05a42918b9bd4663f0aa5ea
+          name: 'Disponibilidade do grupo observability'
+          type: CALCULATED
+          key: 'ca6.group.up[observability]'
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          params: '100*avg(last_foreach(/*/zabbix[host,active_agent,available]?[group="CA6/observability"]))'
+          tags:
+            - tag: component
+              value: availability
+        - uuid: 2b20f1546c664b3d9a3bd103aa4dde7e
+          name: 'CPU médio de todas as VMs'
+          type: CALCULATED
+          key: ca6.cpu.utilization.avg
+          delay: 30s
+          value_type: FLOAT
+          units: '%'
+          params: 'avg(last_foreach(/*/ca6.cpu.utilization?[group="CA6"]))'
+          tags:
+            - tag: component
+              value: cpu
+        - uuid: a75d0839ee7c42039d22dc486286cf6e
+          name: 'Hosts com o agente indisponível'
+          type: CALCULATED
+          key: ca6.hosts.down
+          delay: 30s
+          params: 'count(last_foreach(/*/zabbix[host,active_agent,available]?[group="CA6"]),"eq",0)'
+          tags:
+            - tag: component
+              value: availability
+  # Triggers on web scenario items (they are not template items, so they live here)
+  triggers:
+    - uuid: 6ee35f62983d408aa19adc413768b85c
+      expression: 'min(/CA6 Bookstore/web.test.fail[Bookstore via proxy],2m)>0'
+      recovery_mode: RECOVERY_EXPRESSION
+      recovery_expression: 'last(/CA6 Bookstore/web.test.fail[Bookstore via proxy])=0'
+      name: 'BookstoreUserCheckFailed: GET /books através do proxy falha ({HOST.NAME})'
+      opdata: 'Passo que falha: {ITEM.LASTVALUE1}'
+      priority: WARNING
+      description: 'A verificação sintética (web scenario) de {$PROXY.URL}/books falha há 2 minutos: é o que um utilizador vê. Resolve no primeiro pedido com sucesso.'
+      dependencies:
+        - name: 'BookstoreDown: Bookstore indisponível em {HOST.NAME}'
+          expression: 'max(/CA6 Bookstore/net.tcp.service[http,,{$BOOKSTORE.PORT}],1m)=0'
+        - name: 'HighHttpErrorRate: taxa de erros 5xx elevada no Bookstore ({HOST.NAME})'
+          expression: 'min(/CA6 Bookstore/bookstore.http.errors.ratio,1m)>{$HTTP.ERRORS.MAX} and avg(/CA6 Bookstore/bookstore.http.requests.rate,1m)>{$HTTP.MIN.RATE}'
+      tags:
+        - tag: alert
+          value: BookstoreUserCheckFailed
+        - tag: scope
+          value: availability
+        - tag: severity
+          value: warning
+  graphs:
+    - uuid: aff935a8f40243e4ae571a75567981eb
+      name: 'CPU e memória (%)'
+      ymin_type_1: FIXED
+      ymax_type_1: FIXED
+      graph_items:
+        - color: 1A7C11
+          item:
+            host: 'CA6 Linux host'
+            key: ca6.cpu.utilization
+        - sortorder: '1'
+          color: 2774A4
+          item:
+            host: 'CA6 Linux host'
+            key: ca6.memory.utilization
+    - uuid: b852b4dd1e2d4d9da85699522bd801e5
+      name: 'Disco (%) e load average'
+      graph_items:
+        - color: F63100
+          item:
+            host: 'CA6 Linux host'
+            key: 'vfs.fs.size[/,pused]'
+        - sortorder: '1'
+          color: A54F10
+          yaxisside: RIGHT
+          item:
+            host: 'CA6 Linux host'
+            key: 'system.cpu.load[all,avg1]'
+    - uuid: dfb1affc552744da93c61775c5191dae
+      name: 'Bookstore: débito e erros (req/s)'
+      graph_items:
+        - color: 1A7C11
+          item:
+            host: 'CA6 Bookstore'
+            key: bookstore.http.requests.rate
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: 'CA6 Bookstore'
+            key: bookstore.http.errors.rate
+    - uuid: 6e503005bb3046498de79bb59836b1f4
+      name: 'Bookstore: pool de ligações à BD (HikariCP)'
+      graph_items:
+        - color: 1A7C11
+          item:
+            host: 'CA6 Bookstore'
+            key: bookstore.hikaricp.active
+        - sortorder: '1'
+          color: 2774A4
+          item:
+            host: 'CA6 Bookstore'
+            key: bookstore.hikaricp.idle
+        - sortorder: '2'
+          color: F63100
+          item:
+            host: 'CA6 Bookstore'
+            key: bookstore.hikaricp.pending
