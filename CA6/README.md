@@ -18,6 +18,7 @@ O objetivo do CA6 é construir uma plataforma de observabilidade para o Bookstor
 
 - **Parte 1:** recolha de métricas de infraestrutura e de aplicação com Prometheus, análise com PromQL e deteção de indisponibilidade.
 - **Parte 2:** recording rules, alerting rules, Alertmanager e dashboards Grafana.
+- **Alternativa:** os requisitos da Parte 2 implementados com Zabbix 7.0 LTS, sem Prometheus nem Grafana (secção 5).
 
 ### Ferramentas e Versões Utilizadas
 
@@ -30,6 +31,7 @@ O objetivo do CA6 é construir uma plataforma de observabilidade para o Bookstor
 | **Alertmanager** | 0.26 (pacote `prometheus-alertmanager` do Ubuntu 24.04, com `amtool`) | Routing, grouping e inibição dos alertas (Parte 2) |
 | **Grafana** | OSS, repositório oficial `apt.grafana.com` (canal stable) | Dashboards provisionados como código (Parte 2) |
 | **Micrometer / Spring Boot Actuator** | Spring Boot 3.5.9 + `micrometer-registry-prometheus` (versão do BOM) | Métricas da aplicação em `/actuator/prometheus` |
+| **Zabbix** (alternativa) | 7.0 LTS, repositório oficial `repo.zabbix.com` (servidor PostgreSQL, frontend Nginx/PHP-FPM, agent 2) | Solução alternativa: recolha, alertas, gestão de alertas e dashboards (secção 5) |
 
 ---
 
@@ -100,7 +102,15 @@ CA6/
       grafana/provisioning/   # datasources e dashboards provisionados como código
       grafana/dashboards/     # JSON dos dashboards
       app/, nginx/            # como na Parte 1 (+ timeout do HikariCP)
-  alternative/                # solução alternativa (sem Prometheus/Grafana)
+  part2-alternative/          # solução alternativa com Zabbix 7.0 LTS (secção 5)
+    Vagrantfile               # as mesmas 4 VMs; monitor com Zabbix server, PostgreSQL e frontend
+    provision/
+      zabbix-agent.sh         # Zabbix agent 2 em todas as VMs (substitui o Node Exporter)
+      zabbix-server.sh        # servidor, base de dados e frontend
+      zabbix-config.sh/.py    # aplica config/zabbix pela API e valida
+      alert-logger.py         # recetor do webhook das notificações
+      ...                     # restantes scripts iguais à Parte 2
+    config/zabbix/            # templates.yaml, mediatypes.yaml, setup.yaml
 ```
 
 ---
@@ -899,7 +909,14 @@ Da primeira falha à notificação passaram **1 min 32 s**: cerca de 20 s até �
 
 ## 5. Alternativa de Observabilidade
 
-Esta secção propõe e analisa uma solução de observabilidade sem Prometheus nem Grafana, capaz de cumprir os mesmos requisitos do CA6. A alternativa **não foi implementada**: é feita a análise comparativa, o desenho da arquitetura e o plano de implementação (secção 5.3).
+Esta secção propõe, analisa e **implementa** uma solução de observabilidade sem Prometheus, Alertmanager nem Grafana, capaz de cumprir os mesmos requisitos do CA6. A implementação está na pasta `CA6/part2-alternative` e segue a mesma abordagem *as-code* da Parte 2: as VMs, os agentes, o servidor e toda a configuração de monitorização (templates, alertas, routing e dashboard) são criados pelo `vagrant up`, sem passos manuais na interface.
+
+- **5.1:** comparação com Prometheus e Grafana
+- **5.2:** arquitetura da solução alternativa
+- **5.3:** implementação (tutorial)
+- **5.4:** demonstração dos alertas e experiência de falha
+- **5.5:** requisitos não cobertos e limitações
+- **5.6:** reflexão sobre as diferenças
 
 **Candidatas consideradas:**
 
@@ -951,91 +968,423 @@ O **Zabbix** foi escolhido por ser uma abordagem diferente da base. A base é um
 
 ### 5.2. Arquitetura da Solução Alternativa
 
-A arquitetura mantém as mesmas 4 VMs e a mesma separação de responsabilidades da base. Muda apenas a pilha na VM monitor e o agente nas restantes.
+A arquitetura mantém as mesmas 4 VMs, os mesmos IPs e a mesma separação de responsabilidades da base. As VMs `db`, `app` e `proxy` usam os mesmos scripts de provisionamento da Parte 2. Muda apenas a pilha na VM monitor e o agente em todas as VMs.
 
 ```text
                          host (Windows)
-   localhost:8080 ──► proxy  192.168.56.43  (Nginx, zabbix-agent2)            host group: edge
+   localhost:8080 ──► proxy  192.168.56.43  (Nginx, zabbix-agent2)            host group: CA6/edge
                         │
                         ▼
-                      app    192.168.56.42  (Bookstore :8080, zabbix-agent2)  host group: backend
+                      app    192.168.56.42  (Bookstore :8080, zabbix-agent2)  host group: CA6/backend
                         │ JDBC
                         ▼
-                      db     192.168.56.41  (H2 :9092, zabbix-agent2)         host group: data
+                      db     192.168.56.41  (H2 :9092, zabbix-agent2)         host group: CA6/data
 
-   localhost:8081 ──► monitor 192.168.56.44                                   host group: observability
-                        zabbix-server ◄──── itens dos agentes (:10050 passivo / :10051 ativo)
-                          │   └──────────── HTTP agent → http://192.168.56.42:8080/actuator/prometheus
-                          │   └──────────── web scenario → http://192.168.56.43/books
-                          ▼
-                        PostgreSQL (history, trends, configuração)
-                        zabbix-frontend (Nginx + PHP) → dashboards, problemas, actions
+   localhost:8081 ──► monitor 192.168.56.44  (zabbix-agent2)                  host group: CA6/observability
+                        zabbix-server :10051 ◄──── agentes ativos das 4 VMs (autoregistration + valores)
+                          ├── simple check + HTTP agent ──► http://192.168.56.42:8080 (/actuator/prometheus)
+                          ├── web scenario ───────────────► http://192.168.56.43/books
+                          └── itens calculados (rácios e agregações por grupo)
+                        PostgreSQL (history, trends e configuração)
+                        frontend Zabbix (Nginx + PHP-FPM) → dashboard, problemas, actions
                           │
-                          └──► media type webhook / e-mail (notificações por severidade)
+                          └──► media type webhook ──► alert-logger 127.0.0.1:5001 (journal)
 ```
 
 | Componente | VM | Papel | Equivalente na base |
 |---|---|---|---|
-| `zabbix-server-pgsql` | monitor | recolha, avaliação de triggers, execução de actions | Prometheus + Alertmanager |
+| `zabbix-server-pgsql` 7.0 LTS | monitor | recolha, avaliação de triggers, execução de actions | Prometheus + Alertmanager |
 | PostgreSQL | monitor | armazenamento de métricas e configuração | TSDB do Prometheus |
-| `zabbix-frontend-php` + Nginx | monitor | interface web, dashboards, gestão de problemas | Grafana |
-| `zabbix-agent2` | todas | métricas do host (CPU, memória, disco, rede, serviços systemd) | Node Exporter |
-| *HTTP agent item* | (no servidor) | lê `/actuator/prometheus` e extrai as métricas Micrometer | job `bookstore` |
+| `zabbix-frontend-php` + `zabbix-nginx-conf` | monitor | interface web, dashboards, gestão de problemas, API JSON-RPC | Grafana |
+| `zabbix-agent2` (modo ativo) | todas | métricas do host (CPU, memória, disco, rede, portas e processos) | Node Exporter |
+| *HTTP agent item* + *dependent items* | (no servidor) | lê `/actuator/prometheus` e extrai as métricas Micrometer | job `bookstore` |
+| *Simple check* `net.tcp.service` | (no servidor) | disponibilidade do Bookstore (1/0) | `up{job="bookstore"}` |
 | *Web scenario* | (no servidor) | verificação sintética de `GET /books` através do proxy | (não existe na base) |
+| `alert-logger` | monitor | recetor do webhook das notificações | o mesmo recetor da Parte 2 |
 
-**Como cumpriria os requisitos do CA6:**
+**Mapeamento da base para a alternativa:**
 
-| Requisito do CA6 | Implementação em Zabbix | Cobertura |
+| Base (Parte 2) | Alternativa (Zabbix) |
+|---|---|
+| Node Exporter em cada VM | `zabbix-agent2` em modo **ativo**, com **autoregistration** (`HostMetadata`) |
+| `static_configs` + labels `group`/`tier` | ações de autoregistration → *host groups* `CA6/edge`, `CA6/backend`, `CA6/data`, `CA6/observability` + tags `tier`/`service` |
+| job `bookstore` (scrape de `/actuator/prometheus`) | *HTTP agent master item* + *dependent items* com pré-processamento **Prometheus pattern** |
+| recording rules de **rate** | pré-processamento **Change per second** |
+| recording rules de **agregação** e rácios | **itens calculados** (`avg(last_foreach(...))`, rácios entre itens) |
+| alerting rules (`expr` + `for` + `severity`) | **triggers** com janela temporal (`min(...,2m)>80`), severidade *High*/*Warning* e tags |
+| rotas do Alertmanager por `severity` | duas **trigger actions** com escalonamentos diferentes |
+| inibição do Alertmanager | **dependências entre triggers** |
+| recetor webhook | **media type webhook** para o mesmo `alert-logger` |
+| Grafana + variáveis `group`/`job`/`instance` | **dashboard global** com 4 páginas + *Host navigator* (grupo → VM) + *template dashboard* por VM |
+| `promtool` / `amtool` | validação pela própria API (`configuration.import`) e verificação final no `zabbix-config.py` |
+
+### 5.3. Implementação (`CA6/part2-alternative`)
+
+#### 5.3.1. Estrutura e arranque
+
+```text
+CA6/part2-alternative/
+  Vagrantfile                      # 4 VMs (cogsi-ca6-alt-*), mesmos IPs da Parte 1/2
+  config/
+    app/, nginx/                   # iguais à Parte 2
+    zabbix/
+      templates.yaml               # templates CA6 (formato nativo de export do Zabbix 7.0)
+      mediatypes.yaml              # media type webhook (formato nativo)
+      setup.yaml                   # grupos, autoregistration, routing por severidade, dashboard
+  provision/
+    db.sh, app-*.sh, proxy.sh, wait-for-h2.sh   # iguais à Parte 2
+    zabbix-agent.sh                # Zabbix agent 2 em todas as VMs (substitui o node-exporter.sh)
+    zabbix-server.sh               # servidor + PostgreSQL + frontend (Nginx/PHP-FPM) na VM monitor
+    zabbix-config.sh               # alert-logger + aplicação de config/zabbix pela API
+    zabbix-config.py               # cliente da API JSON-RPC (idempotente) + validação
+    alert-logger.py                # recetor do webhook (escreve no journal)
+  scripts/load.sh                  # gerador de tráfego (igual à Parte 2)
+```
+
+A Parte 1, a Parte 2 e a alternativa usam os mesmos IPs e a porta 8080 no host, por isso só um dos ambientes pode estar ligado:
+
+```powershell
+cd CA6/part2; vagrant halt
+cd ../part2-alternative; vagrant up            # ~20 min: compila o Bookstore e instala o Zabbix
+Get-Content secrets/zabbix_admin_password      # password do utilizador Admin
+```
+
+| Serviço | URL no host |
+|---|---|
+| Bookstore (via Nginx) | http://localhost:8080/books |
+| Zabbix (frontend e dashboard) | http://localhost:8081 (utilizador `Admin`, password em `part2-alternative/secrets/zabbix_admin_password`) |
+| Notificações | `vagrant ssh monitor -c "journalctl -u alert-logger -f"` |
+
+O Vagrantfile gera em `secrets/` (no `.gitignore`) três segredos: `db_password` (H2), `zabbix_db_password` (role PostgreSQL do Zabbix) e `zabbix_admin_password` (utilizador `Admin` do frontend e da API). Em relação à Parte 2:
+- os nomes das VMs passam a `cogsi-ca6-alt-*`;
+- o provisioner `node-exporter` é substituído por `zabbix-agent` em todas as VMs;
+- a VM monitor passa a 2,5 GB (servidor + PostgreSQL + PHP-FPM) e reencaminha a porta 80 para `localhost:8081`;
+- a VM monitor tem três provisioners, por esta ordem: `zabbix-server`, `zabbix-agent` (o monitor monitoriza-se a si próprio) e `zabbix-config`.
+
+#### 5.3.2. Agentes e autoregistration (substitui o Node Exporter)
+
+O `provision/zabbix-agent.sh` corre em todas as VMs:
+1. instala o repositório oficial `repo.zabbix.com` (Zabbix 7.0 LTS para Ubuntu 24.04), porque o Zabbix não está no arquivo do Ubuntu, e depois o pacote `zabbix-agent2`;
+2. gera o `/etc/zabbix/zabbix_agent2.conf` a partir de uma cópia intacta do ficheiro do pacote, com um bloco gerido pelo script;
+3. abre no ufw a porta 10050 apenas a partir do monitor;
+4. verifica que o agente está ativo e lê métricas locais (`zabbix_agent2 -t 'vm.memory.size[pavailable]'`).
+
+```ini
+# Bloco gerido (exemplo da VM app)
+# Checks passivos só a partir do servidor
+Server=192.168.56.44
+# Checks ativos: o agente liga-se a monitor:10051
+ServerActive=192.168.56.44
+Hostname=app
+# Endereço da rede privada, não o da NAT
+HostInterface=192.168.56.42
+# Lido pelas ações de autoregistration
+HostMetadata=ca6 group=backend role=app
+```
+
+O `HostMetadata` vem do Vagrantfile:
+
+```ruby
+def zabbix_agent(node, name, ip, group)
+  node.vm.provision "zabbix-agent", type: "shell", path: "provision/zabbix-agent.sh", env: {
+    "MONITOR_IP" => MONITOR_IP, "AGENT_HOSTNAME" => name, "AGENT_IP" => ip,
+    "AGENT_METADATA" => "ca6 group=#{group} role=#{name}",
+  }
+end
+```
+
+**Porquê modo ativo e autoregistration?**
+- No modo ativo é o agente que se liga ao servidor (porta 10051). Só o monitor precisa de aceitar ligações dos agentes; nas outras VMs a porta 10050 fica aberta apenas para diagnóstico (`zabbix_get`).
+- Nenhum host é criado à mão. Quando um agente desconhecido se liga, o servidor executa as ações de autoregistration definidas em `config/zabbix/setup.yaml`. Cada ação procura o grupo no `HostMetadata` e dá ao host os grupos e os templates:
+
+| `HostMetadata` contém | VM | Grupos | Templates |
+|---|---|---|---|
+| `group=edge` | proxy | `CA6`, `CA6/edge` | `CA6 Linux host`, `CA6 Nginx proxy` |
+| `group=backend` | app | `CA6`, `CA6/backend` | `CA6 Linux host`, `CA6 Bookstore` |
+| `group=data` | db | `CA6`, `CA6/data` | `CA6 Linux host`, `CA6 H2 database` |
+| `group=observability` | monitor | `CA6`, `CA6/observability` | `CA6 Linux host`, `CA6 Zabbix stack`, `CA6 Aggregates`, `Zabbix server health` (oficial) |
+
+Os *host groups* fazem o papel do label `group` da Parte 2. As *tags* dos templates (`tier: application | infrastructure | monitoring` e `service: node | bookstore | h2 | nginx | zabbix`) fazem o papel dos labels `tier` e `job`, e passam para os problemas gerados.
+
+As VMs db, app e proxy arrancam antes do monitor. Os agentes ficam a tentar ligar-se ao servidor e registam-se poucos segundos depois de as ações de autoregistration existirem.
+
+#### 5.3.3. Servidor Zabbix, base de dados e frontend
+
+O `provision/zabbix-server.sh` (VM monitor) instala a plataforma:
+
+1. **Pacotes:** `zabbix-server-pgsql`, `zabbix-frontend-php`, `php-pgsql`, `zabbix-nginx-conf`, `zabbix-sql-scripts` (repositório oficial) e `postgresql` (Ubuntu).
+2. **PostgreSQL:** cria o role `zabbix` (password de `secrets/zabbix_db_password`) e a base de dados `zabbix`, e importa o esquema inicial (`server.sql.gz`) apenas na primeira vez.
+3. **Servidor:** o `zabbix_server.conf` é gerado a partir do ficheiro do pacote, com um bloco gerido (`DBHost`, `DBName`, `DBUser`, `DBPassword`).
+4. **Frontend:** escreve o `zabbix.conf.php` (o que dispensa o assistente de instalação da interface web), põe o Nginx a escutar na porta 80 (`localhost:8081` no host) e define o fuso horário do PHP-FPM.
+5. **Firewall:** abre a porta 80 e a porta 10051 apenas para os IPs das outras três VMs.
+6. **Health checks:** o servidor escuta em 10051 e a API responde a `apiinfo.version`.
+
+Como no `monitor.sh` da Parte 2, cada ficheiro só é substituído (e o serviço só é reiniciado) quando o conteúdo muda, por isso o script é idempotente.
+
+#### 5.3.4. Configuração como código
+
+No Zabbix a configuração vive na base de dados, não em ficheiros lidos pelo servidor. Para a manter versionada, está em três ficheiros em `config/zabbix`, aplicados pela **API JSON-RPC** pelo `provision/zabbix-config.py` (chamado pelo `zabbix-config.sh`):
+
+| Ficheiro | Formato | Conteúdo | Aplicado com |
+|---|---|---|---|
+| `templates.yaml` | nativo de export do Zabbix 7.0 | 6 templates: itens, LLD de interfaces de rede, itens calculados, triggers, *web scenario*, gráficos, *template dashboard* | `configuration.import` (criar e atualizar) |
+| `mediatypes.yaml` | nativo de export do Zabbix 7.0 | media type webhook `CA6 alert-logger webhook` | `configuration.import` |
+| `setup.yaml` | YAML próprio (objetos da API por nome) | *host groups*, ações de autoregistration, media do utilizador, trigger actions (routing), dashboard global | `hostgroup.*`, `action.*`, `user.update`, `dashboard.*` |
+
+O `zabbix-config.py` só usa a biblioteca padrão do Python e o PyYAML:
+1. faz login como `Admin`. Na primeira execução troca a password por omissão (`zabbix`) pela de `secrets/zabbix_admin_password`;
+2. importa `mediatypes.yaml` e `templates.yaml`;
+3. cria os *host groups*, remove o host "Zabbix server" criado pelo pacote (substituído pelo host `monitor` autoregistado) e cria ou atualiza as ações de autoregistration;
+4. configura os media do utilizador e as duas trigger actions (secção 5.3.7);
+5. espera até os 4 hosts estarem registados com templates;
+6. cria ou atualiza o dashboard, resolvendo os nomes (`app` + `bookstore.http.requests.rate`) para IDs;
+7. valida: todos os hosts com o agente UP e todos os itens dos templates CA6 suportados e com dados. Se não, o provisionamento falha.
+
+Os objetos são procurados pelo nome e atualizados, ou criados se não existirem. Correr o script outra vez não duplica nada:
+
+```powershell
+vagrant provision monitor --provision-with zabbix-config
+```
+
+No fim do provisionamento aparece o resumo:
+
+```text
+[zabbix-config] Resumo:
+  HOST     AGENTE      GRUPOS               TEMPLATES
+  app      UP          CA6,CA6/backend      CA6 Bookstore, CA6 Linux host
+  db       UP          CA6,CA6/data         CA6 H2 database, CA6 Linux host
+  monitor  UP          CA6,CA6/observability CA6 Aggregates, CA6 Linux host, CA6 Zabbix stack, Zabbix server health
+  proxy    UP          CA6,CA6/edge         CA6 Linux host, CA6 Nginx proxy
+[zabbix-config] Itens CA6: ... ativos, 0 ainda sem dados, 0 nao suportados
+[zabbix-config] Configuracao aplicada e validada.
+```
+
+Se um template for alterado na interface, tem de ser exportado (*Data collection → Templates → Export*) para o `templates.yaml`. O Git continua a ser a fonte de verdade, mas isto depende de disciplina, ao contrário dos ficheiros que o Prometheus lê diretamente.
+
+#### 5.3.5. Templates e métricas
+
+| Template | Ligado a | Itens principais |
 |---|---|---|
-| Métricas de infraestrutura em todas as VMs | template *Linux by Zabbix agent* aplicado a cada host | total |
-| Métricas da aplicação (Actuator + Micrometer) | *master item* HTTP sobre `/actuator/prometheus` + *dependent items* com *Prometheus pattern* (por exemplo `bookstore_orders_placed_total`, `jvm_memory_used_bytes{area="heap"}`); LLD para `http_server_requests_seconds_count` por `uri` e `status` | total, com mais configuração |
-| Organização com labels (aplicação vs infraestrutura) | *host groups* (`edge`, `backend`, `data`, `observability`) e *tags* (`tier: application/infrastructure`) | total |
-| Deteção de indisponibilidade | triggers `nodata()` sobre `agent.ping` (host em baixo) e sobre o item HTTP (Bookstore em baixo); falha do *web scenario* | total |
-| Recording rules (agregação e rate) | *calculated items* (ex.: `avg_foreach(/*/system.cpu.util?[group="backend"],1m)`) e pré-processamento *change per second* | parcial (ver 5.4) |
-| Alertas com severidade, anotações e duração | triggers com severidade *Warning*/*High*/*Disaster*, nome e descrição com macros (`{HOST.NAME}`, `{ITEM.LASTVALUE}`) e funções com janela (`min(...,2m)`) | total |
-| Routing por severidade | duas *actions* com a condição "Trigger severity ≥ High" e "= Warning", cada uma com o seu *media type* e escalonamento | total |
-| Grouping de alertas | sem equivalente direto; aproximação com *event correlation* e tags | parcial |
-| Inibição | dependências entre triggers (ex.: "Bookstore em baixo" depende de "host app em baixo") | total |
-| Dashboard operacional | dashboard com widgets *Honeycomb* (disponibilidade), *Graph* (CPU, memória, débito, latência), *Item value* (métricas de negócio), *Problems* | total |
-| Variáveis job / grupo / instância | *Host navigator* e *Item navigator* a filtrar os restantes widgets; *template dashboards* por host | parcial |
-| Experiência de falha controlada | o mesmo cenário (H2 parado): trigger de erros 5xx → action *High* → widget *Problems* → gráficos do host db → recuperação | total |
+| `CA6 Linux host` | todas as VMs | `agent.ping`, disponibilidade do agente (`zabbix[host,active_agent,available]` → 1/0), CPU (`100 - system.cpu.util[,idle]`), memória (`100 - vm.memory.size[pavailable]`), disco (`vfs.fs.size[/,pused]`), load, tráfego de rede por interface (LLD `net.if.discovery`) |
+| `CA6 Bookstore` | app | disponibilidade HTTP (*simple check*), `/actuator/prometheus` (*master item*) e as métricas extraídas: débito, erros 5xx, tempo de resposta, encomendas, livros no catálogo, heap, GC, threads, HikariCP; *web scenario* `GET /books` via proxy |
+| `CA6 H2 database` | db | porta 9092 à escuta (`net.tcp.listen[9092]`), processos do servidor H2 (`proc.num`) |
+| `CA6 Nginx proxy` | proxy | porta 80 à escuta, processos do Nginx |
+| `CA6 Zabbix stack` | monitor | frontend (porta 80) e PostgreSQL (porta 5432) à escuta |
+| `CA6 Aggregates` | monitor | itens calculados sobre todos os hosts (disponibilidade por grupo, CPU médio, hosts DOWN) |
 
-### 5.3. Implementação
+As métricas Micrometer são lidas como na base: o servidor faz um pedido HTTP a `http://192.168.56.42:8080/actuator/prometheus` a cada 10 s (*master item*, não guardado) e cada métrica é extraída com o pré-processamento **Prometheus pattern**, que aceita os mesmos seletores de labels da PromQL e uma função de agregação:
 
-A alternativa **não foi implementada**. Se fosse, a implementação seguiria a mesma abordagem *as-code* da base, na pasta `CA6/alternative/`:
+```yaml
+- name: 'Débito de pedidos HTTP'
+  type: DEPENDENT
+  key: bookstore.http.requests.rate
+  value_type: FLOAT
+  units: req/s
+  preprocessing:
+    - type: PROMETHEUS_PATTERN
+      parameters:
+        - 'http_server_requests_seconds_count{uri!~"/actuator.*"}'   # sem os pedidos de monitorização
+        - function
+        - sum
+      error_handler: CUSTOM_VALUE        # 0 enquanto ainda não houve pedidos
+      error_handler_params: '0'
+    - type: CHANGE_PER_SECOND             # contador -> taxa (equivalente a rate())
+      parameters: ['']
+  master_item:
+    key: bookstore.metrics.raw
+```
 
-1. **Vagrantfile:** as mesmas VMs e IPs. Na monitor, porta 80 encaminhada para `localhost:8081`.
-2. **`provision/zabbix-server.sh` (monitor):** instalar o repositório oficial (`repo.zabbix.com`, Zabbix 7.0 LTS para Ubuntu 24.04), PostgreSQL, `zabbix-server-pgsql`, `zabbix-frontend-php` e `zabbix-nginx-conf`. Criar a base de dados, importar o esquema e gerar as credenciais em `secrets/`.
-3. **`provision/zabbix-agent.sh` (todas as VMs):** instalar o `zabbix-agent2` em modo ativo com `HostMetadata=<group>`, abrindo no ufw apenas o necessário em relação ao IP do monitor.
-4. **Configuração versionada** em `config/zabbix/`, aplicada por um script que usa a **API JSON-RPC** (com `curl` ou a coleção Ansible `community.zabbix`):
-   - *autoregistration action*: liga cada agente ao template *Linux by Zabbix agent* e ao *host group* indicado no `HostMetadata`;
-   - template `bookstore.yaml` (exportado/importado em YAML): *master item* HTTP, *dependent items*, regra LLD por `uri`/`status`, *calculated items* e triggers;
-   - *media type* webhook e duas *actions* por severidade;
-   - dashboard exportado em YAML.
-5. **Validação:** o script de provisionamento consulta a API (`host.get`, `item.get`, `trigger.get`) e falha se algum host não estiver disponível ou algum item não tiver dados, como o `monitor.sh` faz com os targets do Prometheus.
-6. **Demonstração:** repetir os cenários das secções 4.3 e 4.8 e comparar tempos de deteção e notificação.
+#### 5.3.6. Equivalentes às recording rules
 
-### 5.4. Requisitos Não Cobertos e Limitações
-
-Como a alternativa não foi implementada, os requisitos de demonstração (evidências de alertas, dashboard e experiência de falha) **não estão cobertos** por esta solução. Ficam cobertos apenas pela solução base (secção 4).
-
-Ao nível do desenho, a análise identifica as seguintes limitações do Zabbix face aos requisitos do CA6:
-
-| Requisito | Limitação | Impacto |
+| Recording rule (base) | Item na alternativa | Técnica |
 |---|---|---|
-| **Recording rules** | não existem regras que pré-calculem expressões arbitrárias e criem séries novas com labels. Os *calculated items* são calculados por host e por item, e o percentil de latência (`histogram_quantile`) exigiria um item JavaScript de pré-processamento sobre os buckets | as agregações (média por grupo, rácio de erros) são possíveis; os percentis são trabalhosos |
-| **Grouping de alertas** | as notificações são enviadas por problema. Não há `group_by` que junte vários problemas de um grupo de hosts numa só notificação | numa falha de uma VM inteira chegam várias notificações (mitigado com dependências entre triggers) |
-| **Modelo multidimensional** | cada combinação de labels (ex.: `uri` × `status`) tem de ser um item, criado por LLD | mais configuração e mais itens na base de dados do que séries no Prometheus |
-| **Configuração como código** | a configuração fica na base de dados; o versionamento depende de exports YAML e de scripts sobre a API | menos natural do que ficheiros YAML validados com `promtool`/`amtool`; risco de divergência se alguém alterar a configuração na interface |
-| **Variáveis do dashboard** | os navegadores de host/item da versão 7.0 filtram widgets, mas não há variáveis encadeadas definidas por query como no Grafana | o drill-down serviço → grupo → instância é menos flexível |
-| **Recursos** | servidor + PostgreSQL + PHP | a VM monitor precisaria de mais memória do que os 2 GB da base |
+| `instance:http_requests:rate1m` | `bookstore.http.requests.rate` | **rate**: *Prometheus pattern* com `sum` + *Change per second* |
+| `instance:http_requests_5xx:rate1m` | `bookstore.http.errors.rate` | **rate**: idem, com `status=~"5.."` |
+| `instance:http_requests_errors:ratio1m` | `bookstore.http.errors.ratio` | item calculado: `100*avg(//errors.rate,1m)/(avg(//requests.rate,1m)+0.000001)` |
+| `instance:http_request_duration_seconds:p95_5m` | `bookstore.http.latency.avg` | item calculado: taxa da soma dos tempos / taxa do número de pedidos (**média**, não p95) |
+| `instance:jvm_heap_utilisation:ratio` | `bookstore.jvm.heap.utilization` | item calculado: `100*last(//heap.used)/last(//heap.max)` |
+| `instance:bookstore_orders_placed:rate5m` | `bookstore.orders.rate` | **rate**: *Change per second* × 60 (encomendas por minuto) |
+| `instance:node_cpu_utilisation:ratio` | `ca6.cpu.utilization` | *dependent item*: `100 - idle` (o agente já calcula a utilização) |
+| `group:up:avg` | `ca6.group.up[edge\|backend\|data\|observability]` | **agregação**: `100*avg(last_foreach(/*/zabbix[host,active_agent,available]?[group="CA6/backend"]))` |
+| `job:up:avg` (por serviço) | `ca6.hosts.down`, `ca6.cpu.utilization.avg` | **agregação**: `count(last_foreach(...),"eq",0)` e `avg(last_foreach(...))` sobre o grupo `CA6` |
 
-**Reflexão.** Para este cenário (uma aplicação instrumentada com Micrometer e métricas expostas no formato Prometheus), a solução base é mais adequada:
-- as métricas da aplicação são consumidas sem tradução;
-- a PromQL permite as agregações, rácios e percentis pedidos;
-- toda a configuração vive em ficheiros versionados.
+Tal como as recording rules, estes itens são guardados como séries novas e reutilizados pelos triggers e pelo dashboard: o alerta e o painel medem a mesma coisa.
 
-O Zabbix seria preferível num ambiente com muitos servidores e equipamentos tradicionais (SNMP, autoregistration), em que interessam o escalonamento de notificações, a gestão de problemas (confirmação, manutenção) e um produto único com interface integrada.
+#### 5.3.7. Alertas (triggers)
+
+Os mesmos alertas da Parte 2, com a severidade *critical* mapeada para **High** e *warning* para **Warning**. A duração (`for`) passa a ser a janela da função: `min(item,2m)>80` só é verdade se **todos** os valores dos últimos 2 minutos passarem o limite. Os limites estão em macros dos templates (`{$CPU.UTIL.WARN}`, `{$HTTP.ERRORS.MAX}`, …), que podem ser alteradas por host sem mexer no template.
+
+| Trigger | Template | Expressão | Severidade |
+|---|---|---|---|
+| `BookstoreDown` | CA6 Bookstore | `max(net.tcp.service[http,,8080],1m)=0` | High |
+| `HostDown` | CA6 Linux host | `nodata(agent.ping,2m)=1` | High |
+| `H2Down` *(novo)* | CA6 H2 database | `max(net.tcp.listen[9092],1m)=0` | High |
+| `NginxDown` *(novo)* | CA6 Nginx proxy | `max(net.tcp.listen[80],1m)=0` | High |
+| `ObservabilityComponentDown` | CA6 Zabbix stack | `max(net.tcp.listen[80],2m)=0` (frontend) | Warning |
+| `HighCpuUsage` | CA6 Linux host | `min(ca6.cpu.utilization,2m)>80` | Warning |
+| `HighMemoryUsage` | CA6 Linux host | `min(ca6.memory.utilization,5m)>90` | Warning |
+| `DiskAlmostFull` | CA6 Linux host | `min(vfs.fs.size[/,pused],10m)>85` | Warning |
+| `HighHttpErrorRate` | CA6 Bookstore | `min(errors.ratio,1m)>5 and avg(requests.rate,1m)>0.1` | High |
+| `HighRequestLatency` | CA6 Bookstore | `min(latency.avg,2m)>0.5` | Warning |
+| `JvmHeapHigh` | CA6 Bookstore | `min(jvm.heap.utilization,5m)>90` | Warning |
+| `BookstoreUserCheckFailed` *(novo)* | CA6 Bookstore | `min(web.test.fail[Bookstore via proxy],2m)>0`, recupera com `last(...)=0` | Warning |
+
+Cada trigger tem nome e descrição com macros (`{HOST.NAME}`, `{ITEM.LASTVALUE}`), *operational data* (o valor atual aparece na lista de problemas) e as tags `alert`, `scope` e `severity` (com os nomes da base: `critical`/`warning`).
+
+**Dependências (equivalente à inibição):** um trigger dependente não passa a problema, nem é notificado, enquanto o trigger de que depende estiver em problema.
+- `HighHttpErrorRate`, `JvmHeapHigh` → dependem de `BookstoreDown`;
+- `HighRequestLatency`, `BookstoreUserCheckFailed` → dependem de `BookstoreDown` e de `HighHttpErrorRate`.
+
+Na base, a inibição suprimia os warnings de uma instância enquanto houvesse um critical na mesma instância. Aqui a relação é explícita, trigger a trigger.
+
+#### 5.3.8. Gestão de alertas (equivalente ao Alertmanager)
+
+O routing por severidade é feito com duas **trigger actions** (`setup.yaml`), cada uma com a sua política de escalonamento:
+
+| Rota | Condições | Política | Equivalente na base |
+|---|---|---|---|
+| `CA6 route: critical` | grupo `CA6` **e** severidade ≥ High | notifica logo e repete a cada 30 min enquanto o problema durar | `group_wait: 10s`, `repeat_interval: 30m` |
+| `CA6 route: warning` | grupo `CA6` **e** Warning ≤ severidade ≤ Average | só notifica se o problema ainda existir ao fim de 1 min (passo 2 do escalonamento), depois a cada 4 h | `group_wait: 1m`, `repeat_interval: 4h` |
+
+As duas rotas enviam também a mensagem de recuperação (equivalente a `send_resolved: true`). Um warning que resolve em menos de 1 minuto nunca chega a ser notificado, o que filtra oscilações curtas.
+
+Os **recetores** são dois *media* do utilizador `Admin`, do tipo `CA6 alert-logger webhook`, cada um com um filtro de severidade:
+
+| Media (`sendto`) | Severidades aceites |
+|---|---|
+| `http://127.0.0.1:5001/critical` | High, Disaster |
+| `http://127.0.0.1:5001/warning` | Warning, Average |
+
+O media type é um webhook em JavaScript (`mediatypes.yaml`) que envia um JSON com o estado (`firing`/`resolved`), a severidade, o host, o problema e os grupos para o `alert-logger` (a mesma ideia do recetor da Parte 2). Cada notificação fica numa linha do journal:
+
+```text
+[receiver=critical] status=firing severity=High host=app alert="BookstoreDown: Bookstore indisponível em app" groups="CA6, CA6/backend" (eventid=..., action="CA6 route: critical")
+[receiver=critical] status=resolved severity=High host=app alert="BookstoreDown: Bookstore indisponível em app" groups="CA6, CA6/backend" duration=50s (eventid=..., action="CA6 route: critical")
+```
+
+**Grouping:** o Zabbix não tem um equivalente ao `group_by`. Cada problema gera a sua notificação (ver 5.5).
+
+#### 5.3.9. Dashboard e drill-down
+
+O dashboard global **Bookstore — Operational Overview (Zabbix)** (*Dashboards → All dashboards*) segue a mesma hierarquia de informação do dashboard Grafana (secção 4.7): visão geral → serviço (RED) → recursos (USE) → detalhe.
+
+| Página | Widgets | Pergunta a que responde |
+|---|---|---|
+| **Visão geral** | problemas por grupo e severidade · honeycomb da disponibilidade por VM · honeycomb da disponibilidade por serviço (Bookstore, H2, Nginx, frontend) · disponibilidade de cada grupo (itens agregados) · lista de problemas com tags e *operational data* | "há um problema e onde?" |
+| **Aplicação (RED)** | débito (req/s) · taxa de erros 5xx · latência média · pool HikariCP (active/idle/pending) · encomendas por minuto · livros no catálogo · heap da JVM · GC · threads · problemas com a tag `service=bookstore` | *Rate, Errors, Duration* + métricas de negócio |
+| **Infraestrutura (USE)** | *Top hosts* (agente, CPU, memória e disco de cada VM, com barras e cores dos limites) · CPU por VM · memória por VM · tráfego de rede por VM | utilização dos recursos |
+| **Drill-down por VM** | *Host navigator* (grupos → VMs) que controla os outros widgets: CPU, memória, disco, agente, gráficos da VM e problemas da VM selecionada | "porquê, nesta VM?" |
+
+**Drill-down nos três níveis pedidos:**
+- **Grupo / ambiente:** o widget "Problemas por grupo" tem uma linha por *host group* (`CA6/edge`, `CA6/backend`, `CA6/data`, `CA6/observability`), e o *Host navigator* agrupa as VMs por grupo.
+- **Serviço (job):** as tags `service` (`bookstore`, `node`, `h2`, `nginx`, `zabbix`) filtram os problemas; a página RED mostra só o serviço Bookstore.
+- **Instância:** escolher uma VM no *Host navigator* muda os widgets da página 4 para essa VM (os widgets recebem o host do navegador, `override_hostid`). A partir de qualquer host (menu do host → *Dashboards*) abre-se também o *template dashboard* "CA6 - Recursos da VM", que existe em todas as VMs porque está no template `CA6 Linux host`.
+
+**Coerência com os alertas:** os gráficos dos templates mostram os limites dos triggers (linhas tracejadas) e os widgets usam os mesmos itens calculados que os triggers.
+
+### 5.4. Demonstração
+
+Os cenários são os mesmos da Parte 2, para comparar as duas soluções. Em todos, as notificações são acompanhadas numa janela à parte:
+
+```powershell
+vagrant ssh monitor -c "journalctl -u alert-logger -f"       # notificações
+vagrant ssh proxy -c "bash /vagrant/scripts/load.sh 1800"    # tráfego para os painéis RED
+```
+
+O estado dos alertas vê-se em *Monitoring → Problems* (problemas ativos e resolvidos, com a duração) e na página "Visão geral" do dashboard. O estado **normal** é a lista de problemas vazia e todos os hexágonos verdes.
+
+#### Cenário A — indisponibilidade da aplicação (`BookstoreDown`, High)
+
+```powershell
+vagrant ssh app -c "sudo systemctl stop bookstore"
+vagrant ssh app -c "sudo systemctl start bookstore"
+```
+
+- **Ativação:** o *simple check* passa a 0 logo no pedido seguinte (intervalo de 10 s). Ao fim de 1 minuto só com zeros, o `BookstoreDown` passa a problema e a rota `critical` notifica de imediato (`[receiver=critical] status=firing`). Os triggers da aplicação que dependem dele (`HighHttpErrorRate`, `JvmHeapHigh`) não disparam.
+- **Resolução:** com o primeiro valor 1 depois do `start`, o problema é resolvido e chega a linha `status=resolved` com a duração.
+
+#### Cenário B — utilização elevada de recursos (`HighCpuUsage`, Warning)
+
+```powershell
+vagrant ssh app -c "sudo apt-get install -y -qq stress-ng"
+vagrant ssh app -c "stress-ng --cpu 1 --timeout 360s"
+```
+
+- **Ativação:** o CPU da VM app passa os 80% em segundos (1 vCPU), mas o trigger só dispara quando **todos** os valores dos últimos 2 minutos passam o limite. A rota `warning` espera mais 1 minuto (passo 2 do escalonamento) antes de notificar `[receiver=warning] status=firing`.
+- **Resolução:** quando o `stress-ng` termina, o primeiro valor abaixo de 80% resolve o problema e chega a linha `status=resolved`.
+
+#### Experiência de falha controlada (H2 parado)
+
+```powershell
+vagrant ssh db -c "sudo systemctl stop h2"      # falha
+vagrant ssh db -c "sudo systemctl start h2"     # recuperação
+```
+
+1. **Deteção através dos dados de monitorização.** O `load.sh` passa a receber `HTTP 500`. Na página "Aplicação (RED)", a taxa de erros 5xx sobe para perto de 100%, a latência média sobe (cada pedido espera pelo timeout de 5 s do HikariCP) e o pool HikariCP fica sem ligações ativas e com pedidos à espera. Ao contrário da base, há também um sinal direto na VM db: o item "H2: porta 9092 à escuta" passa a DOWN no honeycomb "Disponibilidade por serviço".
+2. **Geração do alerta.** Disparam dois problemas *High*: `H2Down` no host db (a porta deixa de estar à escuta durante 1 minuto) e `HighHttpErrorRate` no host app (mais de 5% de erros durante 1 minuto).
+3. **Processamento das ações.** Os dois seguem a rota `critical` e são notificados de imediato, **um a um** (não há grouping). O `HighRequestLatency` e o `BookstoreUserCheckFailed` não disparam enquanto o `HighHttpErrorRate` estiver em problema (dependências): é o equivalente à inibição da Parte 2.
+4. **Investigação no dashboard.**
+   - A página RED mostra que os erros são do servidor e que o pool de ligações à BD está bloqueado, enquanto o heap, o GC e as threads estão normais.
+   - Na página "Drill-down por VM", ao escolher `CA6/data → db`, a VM db aparece UP, com CPU e memória normais, e o único problema é o `H2Down`.
+   - A confirmação é `vagrant ssh db -c "systemctl status h2 --no-pager"` (`inactive (dead)`).
+5. **Verificação da recuperação.** Depois do `start h2`, o HikariCP volta a ligar-se, o `load.sh` volta a receber `HTTP 200`, os dois problemas são resolvidos e chegam as duas linhas `status=resolved`.
+
+**Linha temporal** (a preencher com os valores medidos):
+
+| Hora | Evento | Fase |
+|---|---|---|
+| hh:mm:ss | `systemctl stop h2` | falha |
+| hh:mm:ss | primeiro `HTTP 500` no `load.sh` | 1 — deteção |
+| hh:mm:ss | `H2Down` e `HighHttpErrorRate` em problema | 2 — alerta |
+| hh:mm:ss | notificações `receiver=critical status=firing` | 3 — ações |
+| hh:mm:ss | `systemctl start h2` | recuperação |
+| hh:mm:ss | primeiro `HTTP 200` | 5 — recuperação |
+| hh:mm:ss | notificações `status=resolved` | 5 — recuperação |
+
+**Diferença em relação à base:** na Parte 2 nenhum target ficava DOWN e só os alertas sobre o comportamento da aplicação detetavam a falha. Com o agente Zabbix, que verifica portas e processos localmente, o serviço H2 é monitorizado diretamente. O alerta aponta logo para a causa (`H2Down` no db), e o `HighHttpErrorRate` mostra o impacto nos utilizadores.
+
+### 5.5. Requisitos Não Cobertos e Limitações
+
+| Requisito do CA6 | Implementação na alternativa | Cobertura |
+|---|---|---|
+| Deploy reprodutível a partir do repositório | `vagrant up` em `CA6/part2-alternative` | total |
+| Métricas de infraestrutura em todas as VMs | template `CA6 Linux host` (Zabbix agent 2) | total |
+| Métricas da aplicação (Actuator + Micrometer) | *HTTP agent* + *dependent items* com *Prometheus pattern* | total |
+| Organização com labels (aplicação vs infraestrutura) | *host groups* + tags `tier` e `service` | total |
+| Deteção de indisponibilidade | `BookstoreDown`, `HostDown`, `H2Down`, `NginxDown` | total |
+| Recording rules (agregação e rate) | *Change per second* e itens calculados (`avg(last_foreach(...))`) | total, exceto o percentil |
+| Alertas com severidade, anotações e duração | triggers com severidade, descrição, tags e janela temporal | total |
+| Demonstração de dois alertas | cenários A e B (secção 5.4) | total |
+| Alertmanager: routing por severidade | duas trigger actions + media com filtro de severidade | total |
+| Alertmanager: grouping | — | **não coberto** |
+| Duas severidades | High e Warning | total |
+| Dashboard operacional | dashboard global com 4 páginas | total |
+| Variáveis job / grupo / instância e drill-down | *Host navigator*, linhas por grupo, tags `service`, *template dashboard* | parcial |
+| Experiência de falha controlada | secção 5.4 | total |
+
+**Limitações:**
+
+| Limitação | Causa | Impacto |
+|---|---|---|
+| **Sem grouping de notificações** | o Zabbix notifica por problema; não há `group_by` | no cenário B, se o CPU subir em várias VMs, chega uma notificação por VM; numa VM desligada chegam notificações separadas (atenuado pelas dependências) |
+| **Latência média em vez de p95** | não há `histogram_quantile`; calcular o percentil a partir dos buckets exigiria pré-processamento JavaScript com estado entre amostras | um pico em poucos pedidos é diluído pela média; o limite do alerta é o mesmo (0,5 s), mas mede outra coisa |
+| **Inibição só por dependências explícitas** | um trigger dependente só é suprimido se o "mestre" já estiver em problema, e as dependências são entre triggers do mesmo host | o `H2Down` (db) não suprime alertas do app; a ordem de disparo importa (por isso o `BookstoreUserCheckFailed` usa uma janela de 2 min) |
+| **Variáveis menos flexíveis** | não há variáveis encadeadas definidas por query como no Grafana; o *Host navigator* filtra os widgets de uma página | o drill-down existe, mas o nível "serviço" é feito com tags e páginas, não com uma variável `job` |
+| **Configuração como código indireta** | a configuração vive na base de dados e é aplicada pela API; parte dela (`setup.yaml`) usa um formato próprio | uma alteração feita na interface tem de ser exportada para o Git à mão; há risco de divergência |
+| **Mais recursos** | servidor + PostgreSQL + Nginx/PHP-FPM | a VM monitor precisa de 2,5 GB (2 GB na base) |
+| **Dependência de repositório externo** | o Zabbix não está no arquivo do Ubuntu 24.04 | o provisionamento precisa de acesso a `repo.zabbix.com` |
+
+### 5.6. Reflexão sobre as Diferenças
+
+- **Recolha.** Na base, o Prometheus faz *pull* de endpoints HTTP e cada exporter é um serviço à parte. No Zabbix, um único agente por VM recolhe métricas do sistema e também verifica portas e processos. O endpoint Micrometer é lido sem tradução graças ao *Prometheus pattern*, mas cada métrica tem de ser declarada como item.
+- **Descoberta e organização.** O *autoregistration* é mais automático do que os `static_configs`: as VMs registam-se sozinhas e recebem grupos e templates pelo `HostMetadata`. Em contrapartida, os labels do Prometheus são mais flexíveis do que *host groups* e tags.
+- **Análise e recording rules.** A PromQL é mais expressiva: agregações arbitrárias por label, rácios e percentis numa expressão. No Zabbix as mesmas contas exigem vários itens (dependentes e calculados) e o percentil não é viável. Para uma aplicação instrumentada com Micrometer, a base é mais natural.
+- **Alertas.** As duas soluções têm severidade, duração e anotações. O Zabbix junta tudo num só produto: problemas com estado, duração, confirmação e histórico na interface, escalonamento por passos e verificação sintética (*web scenario*). O Alertmanager é melhor a reduzir ruído (grouping e inibição por labels).
+- **Dashboards.** O Grafana tem mais tipos de painéis e variáveis encadeadas. O dashboard do Zabbix está integrado com os problemas (cores, contagens, navegação para o host) e os *template dashboards* dão uma vista por VM sem configuração adicional.
+- **Configuração como código.** Na base, os ficheiros YAML são lidos diretamente e validados com `promtool`/`amtool`. No Zabbix foi preciso um script sobre a API para chegar ao mesmo resultado reprodutível. Funciona, mas é mais código para manter e a interface pode introduzir divergências.
+- **Recursos.** A alternativa é mais pesada (base de dados relacional e PHP) e depende de um repositório externo.
+
+**Conclusão.** As duas soluções cumprem os requisitos do CA6. Para este cenário (uma aplicação Spring Boot instrumentada com Micrometer e métricas no formato Prometheus) a solução base é mais adequada: consome as métricas sem tradução, a PromQL faz as agregações, rácios e percentis pedidos e a configuração vive em ficheiros versionados. O Zabbix seria preferível num ambiente com muitos servidores e equipamentos tradicionais (SNMP, *autoregistration*), em que interessam a gestão de problemas (confirmação, manutenção, escalonamento), as verificações de serviços e um produto único com interface integrada. A experiência de falha mostrou ainda uma vantagem prática do agente Zabbix: o serviço parado foi detetado diretamente, e não só pelo seu efeito na aplicação.
 
 ---
 
