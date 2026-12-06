@@ -1,0 +1,46 @@
+# CA6 Part 1 - Prometheus configuration (Observability-as-Code)
+# Installed on the monitor VM at /etc/prometheus/prometheus.yml by provision/monitor.sh,
+# validated with promtool before every (re)start.
+#
+# Organisation:
+#   - one job per kind of exporter (prometheus, node, bookstore)
+#   - one static target group per host, with explicit labels:
+#       instance -> readable VM name instead of IP:port
+#       tier     -> application | infrastructure | monitoring   (application vs infrastructure services)
+#       env      -> environment / group of hosts                  (used by dashboard variables in Part 2)
+#       role     -> function of the VM in the architecture        (db | app | proxy | monitor)
+
+global:
+  scrape_interval: 15s       # default for infrastructure: host metrics change slowly
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: ca6
+
+scrape_configs:
+  # ---------------------------------------------------------------- monitoring stack itself
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']
+        labels: { instance: monitor, tier: monitoring, env: ca6, role: monitor }
+
+  # ---------------------------------------------------------------- infrastructure (node_exporter on every VM)
+  - job_name: node
+    static_configs:
+      - targets: ['192.168.56.41:9100']
+        labels: { instance: db,      tier: infrastructure, env: ca6, role: db }
+      - targets: ['192.168.56.42:9100']
+        labels: { instance: app,     tier: infrastructure, env: ca6, role: app }
+      - targets: ['192.168.56.43:9100']
+        labels: { instance: proxy,   tier: infrastructure, env: ca6, role: proxy }
+      - targets: ['localhost:9100']
+        labels: { instance: monitor, tier: infrastructure, env: ca6, role: monitor }
+
+  # ---------------------------------------------------------------- application (Spring Boot Actuator + Micrometer)
+  - job_name: bookstore
+    scrape_interval: 10s     # application: request rate, latency and availability change fast
+    metrics_path: /actuator/prometheus
+    static_configs:
+      # Scraped directly on the app VM (private network), not through the proxy, which blocks /actuator/prometheus
+      - targets: ['192.168.56.42:8080']
+        labels: { instance: app, tier: application, env: ca6, role: app }
