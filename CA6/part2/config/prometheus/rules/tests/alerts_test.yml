@@ -1,0 +1,46 @@
+# Unit tests for the rules: promtool test rules config/prometheus/rules/tests/alerts_test.yml
+rule_files:
+  - ../recording.yml
+  - ../alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Bookstore stops answering: pending during the "for", firing after 1 minute
+  - interval: 15s
+    input_series:
+      - series: 'up{job="bookstore", instance="app", env="ca6", group="backend", tier="application"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: BookstoreDown
+        exp_alerts: []
+      - eval_time: 105s
+        alertname: BookstoreDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: bookstore, instance: app, env: ca6, group: backend, tier: application }
+            exp_annotations:
+              summary: "Bookstore indisponível em app"
+              description: "O Prometheus não consegue obter /actuator/prometheus de app (backend) há mais de 1 minuto. A aplicação está parada ou inacessível."
+
+  # 1 req/s, of which half fail with 500 -> error ratio 50% -> HighHttpErrorRate
+  - interval: 15s
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="bookstore", instance="app", env="ca6", group="backend", uri="/books", status="200"}'
+        values: '0+15x20'
+      - series: 'http_server_requests_seconds_count{job="bookstore", instance="app", env="ca6", group="backend", uri="/books", status="500"}'
+        values: '0+0x4 0+15x16'
+    promql_expr_test:
+      - expr: instance:http_requests_errors:ratio1m
+        eval_time: 30s
+        exp_samples:
+          - labels: 'instance:http_requests_errors:ratio1m{job="bookstore", instance="app", env="ca6", group="backend"}'
+            value: 0
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HighHttpErrorRate
+        exp_alerts:
+          - exp_labels: { severity: critical, job: bookstore, instance: app, env: ca6, group: backend }
+            exp_annotations:
+              summary: "Taxa de erros 5xx elevada no Bookstore (app)"
+              description: "50% dos pedidos HTTP estão a falhar com 5xx (limite: 5%)."
