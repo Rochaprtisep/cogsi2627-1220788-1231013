@@ -1,0 +1,49 @@
+# CA6 Part 2 - Alertmanager configuration
+# Installed on the monitor VM at /etc/prometheus/alertmanager.yml by provision/monitor.sh (validated with amtool).
+#
+#  Prometheus --(alerts)--> Alertmanager --route by severity--> receiver "critical" | "warning"
+#                                         (grouping, inhibition, repetition)
+# Notifications go to a local webhook (alert-logger, port 5001) that writes them to the journal:
+#   journalctl -u alert-logger -f
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default            # fallback for alerts without a known severity
+  # one notification per group of hosts and severity: e.g. if the app VM goes down, HostDown and
+  # BookstoreDown (both critical, group=backend) arrive together in a single notification
+  group_by: ['group', 'severity']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # critical: service affected -> notify almost immediately and remind often
+    - matchers: ['severity="critical"']
+      receiver: critical
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 30m
+    # warning: degradation -> wait longer to group related alerts and remind less often
+    - matchers: ['severity="warning"']
+      receiver: warning
+      group_wait: 1m
+      group_interval: 5m
+      repeat_interval: 4h
+
+# If something is critical on an instance, its warnings are noise: suppress them while the critical fires
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: ['instance']
+
+receivers:
+  - name: default
+  - name: critical
+    webhook_configs:
+      - url: http://127.0.0.1:5001/critical
+        send_resolved: true
+  - name: warning
+    webhook_configs:
+      - url: http://127.0.0.1:5001/warning
+        send_resolved: true
