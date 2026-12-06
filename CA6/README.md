@@ -899,10 +899,143 @@ Da primeira falha à notificação passaram **1 min 32 s**: cerca de 20 s até �
 
 ## 5. Alternativa de Observabilidade
 
+Esta secção propõe e analisa uma solução de observabilidade sem Prometheus nem Grafana, capaz de cumprir os mesmos requisitos do CA6. A alternativa **não foi implementada**: é feita a análise comparativa, o desenho da arquitetura e o plano de implementação (secção 5.3).
+
+**Candidatas consideradas:**
+
+| Solução | Recolha | Armazenamento | Alertas | Dashboards | Avaliação para o CA6 |
+|---|---|---|---|---|---|
+| **Zabbix 7.0 LTS** | agente Zabbix (passivo/ativo), HTTP, SNMP, JMX | base de dados relacional (PostgreSQL/MySQL) | triggers + actions, integrados | nativos (frontend web) | **escolhida**: cobre recolha, alertas, gestão de alertas e dashboards num só produto open source, instalável por pacotes no Ubuntu 24.04 |
+| TICK (Telegraf + InfluxDB + Chronograf + Kapacitor) | Telegraf (*push*) | InfluxDB (série temporal) | Kapacitor (TICKscripts) | Chronograf | arquitetura parecida com a base (4 componentes); o Kapacitor e o Chronograf estão praticamente descontinuados a favor do InfluxDB 2/3, o que torna a stack pouco recomendável |
+| Elastic (Metricbeat + Elasticsearch + Kibana) | Metricbeat (*push*) | Elasticsearch | Kibana Alerting | Kibana | muito forte em logs; para métricas é pesado (Elasticsearch precisa de ≥ 2–4 GB de RAM) e parte das funcionalidades de alerta exige licença |
+| SaaS (Datadog, New Relic) | agente proprietário | na cloud do fornecedor | integrados | integrados | cumpre tudo, mas é pago, depende de acesso à Internet e não permite reproduzir o ambiente apenas a partir do repositório |
+
+O **Zabbix** foi escolhido por ser uma abordagem diferente da base. A base é uma composição de ferramentas especializadas, com modelo *pull*, armazenamento em séries com labels e configuração em ficheiros. O Zabbix é uma plataforma integrada, com agentes, base de dados relacional e configuração gerida pela interface ou pela API. Isto torna a comparação mais rica.
+
 ### 5.1. Comparação com Prometheus e Grafana
+
+#### Monitorização e alertas: Zabbix vs Prometheus + Alertmanager
+
+| Aspeto | Prometheus + Alertmanager (base) | Zabbix |
+|---|---|---|
+| **Modelo de recolha** | *pull*: o Prometheus faz scrape de endpoints HTTP `/metrics` | agente Zabbix em cada host: **passivo** (o servidor pede os valores, porta 10050) ou **ativo** (o agente envia, porta 10051); também *HTTP agent*, SNMP, IPMI e JMX, sem agente |
+| **Modelo de dados** | séries temporais multidimensionais (nome + labels) | *hosts* → *items* (uma métrica = um item), organizados com *host groups*, *templates* e *tags* |
+| **Armazenamento** | TSDB local, eficiente, retenção por tempo | base de dados relacional: *history* (valores brutos) e *trends* (agregados horários min/avg/max). Mais pesado, mas permite retenção longa e consultas SQL |
+| **Linguagem** | PromQL: agregações arbitrárias por label (`sum by`, `rate`, `histogram_quantile`) | funções em triggers e *calculated items* (`last`, `avg`, `min`, `max`, `count`, `nodata`, funções `*_foreach` para agregar vários hosts). Menos expressiva para análises ad hoc |
+| **Métricas da aplicação** | scrape direto de `/actuator/prometheus` | *HTTP agent item* (*master item*) que lê `/actuator/prometheus`, com *dependent items* extraídos por pré-processamento *Prometheus pattern*; *low-level discovery* (LLD) para criar um item por URI ou status |
+| **Recording rules** | nativas | **sem equivalente direto**: aproximadas com *calculated items* (o valor fica guardado como um item novo) e com o pré-processamento *change per second* (equivalente a `rate`) |
+| **Regras de alerta** | expressão PromQL + `for` + labels + anotações | **triggers**: expressão + 6 níveis de severidade (*Not classified*, *Information*, *Warning*, *Average*, *High*, *Disaster*), *recovery expression* (histerese), *tags*, nome e descrição com macros. A duração equivale a usar `min(/host/item,2m)>80` |
+| **Gestão de alertas** | Alertmanager: routing por labels, grouping, inibição, silences, repetição | **actions**: condições (severidade, host group, tags), operações com **escalonamento por passos**, *media types* (e-mail, webhook, Slack, Teams…), *maintenance periods* (≈ silences), confirmação (*acknowledge*) de problemas. A inibição equivale às **dependências entre triggers**. **Não há grouping** de notificações equivalente ao `group_by` |
+| **Descoberta de alvos** | estática ou *service discovery* (ficheiros, DNS, cloud) | *network discovery* e *autoregistration* de agentes ativos (os hosts registam-se sozinhos e recebem templates automaticamente) |
+| **Configuração como código** | natural: ficheiros YAML versionados e validados (`promtool`, `amtool`) | a configuração vive na base de dados. Como código, via **API JSON-RPC**, export/import de templates em YAML, ou ferramentas externas (coleção Ansible `community.zabbix`, provider Terraform) |
+| **Footprint** | 3 binários leves, sem base de dados | servidor + PostgreSQL + PHP/Nginx: mais memória e mais componentes para manter |
+
+#### Dashboards: Zabbix vs Grafana
+
+| Aspeto | Grafana (base) | Zabbix (frontend nativo) |
+|---|---|---|
+| **Visualizações** | dezenas de tipos de painel (time series, stat, state timeline, bar gauge, tabela, heatmap…) com grande controlo visual | widgets: *Graph*, *Item value*, *Gauge*, *Top hosts*, *Problems*, *Honeycomb*, *Map*, *Geomap*, entre outros. Suficiente para operação, menos flexível no aspeto |
+| **Variáveis / filtros** | template variables encadeadas (`group`, `job`, `instance`) a partir de queries | desde a versão 7.0, os widgets comunicam entre si (*Host navigator*, *Item navigator*): escolher um host num widget filtra os outros. Há também *template dashboards* associados a templates, que aparecem em cada host |
+| **Drill-down** | data links com variáveis no URL | navegação de *maps* e de *problems* para o host, os seus gráficos e o histórico. Integrado, mas menos configurável |
+| **Integração com alertas** | anotações com a série `ALERTS`; data source Alertmanager | nativa: os problemas (triggers ativos) aparecem nos dashboards, com estado, duração e confirmação |
+| **Múltiplas fontes** | sim (Prometheus, Alertmanager, SQL, Loki…) | só os dados do próprio Zabbix |
+| **Como código** | provisioning de data sources e JSON do dashboard (secção 4.5) | dashboards exportáveis com os templates (YAML) ou criados via API |
+
+**Nota:** é comum combinar as duas abordagens, com o Zabbix para recolha e alertas e o Grafana para visualização, através do plugin *Grafana Zabbix*. Aqui a proposta usa só o Zabbix, para cumprir o requisito de não usar Prometheus nem Grafana.
+
+**Síntese:**
+- O **Prometheus** destaca-se na análise de métricas (PromQL, labels, recording rules) e na configuração como código.
+- O **Alertmanager** é mais sofisticado na gestão de notificações (grouping, inibição por labels).
+- O **Zabbix** destaca-se por ser uma plataforma integrada: um só produto, alertas e dashboards ligados, escalonamento de notificações, *autoregistration* e *web scenarios*.
+- A contrapartida do Zabbix é ser mais pesado e menos natural de versionar.
+
 ### 5.2. Arquitetura da Solução Alternativa
+
+A arquitetura mantém as mesmas 4 VMs e a mesma separação de responsabilidades da base. Muda apenas a pilha na VM monitor e o agente nas restantes.
+
+```text
+                         host (Windows)
+   localhost:8080 ──► proxy  192.168.56.43  (Nginx, zabbix-agent2)            host group: edge
+                        │
+                        ▼
+                      app    192.168.56.42  (Bookstore :8080, zabbix-agent2)  host group: backend
+                        │ JDBC
+                        ▼
+                      db     192.168.56.41  (H2 :9092, zabbix-agent2)         host group: data
+
+   localhost:8081 ──► monitor 192.168.56.44                                   host group: observability
+                        zabbix-server ◄──── itens dos agentes (:10050 passivo / :10051 ativo)
+                          │   └──────────── HTTP agent → http://192.168.56.42:8080/actuator/prometheus
+                          │   └──────────── web scenario → http://192.168.56.43/books
+                          ▼
+                        PostgreSQL (history, trends, configuração)
+                        zabbix-frontend (Nginx + PHP) → dashboards, problemas, actions
+                          │
+                          └──► media type webhook / e-mail (notificações por severidade)
+```
+
+| Componente | VM | Papel | Equivalente na base |
+|---|---|---|---|
+| `zabbix-server-pgsql` | monitor | recolha, avaliação de triggers, execução de actions | Prometheus + Alertmanager |
+| PostgreSQL | monitor | armazenamento de métricas e configuração | TSDB do Prometheus |
+| `zabbix-frontend-php` + Nginx | monitor | interface web, dashboards, gestão de problemas | Grafana |
+| `zabbix-agent2` | todas | métricas do host (CPU, memória, disco, rede, serviços systemd) | Node Exporter |
+| *HTTP agent item* | (no servidor) | lê `/actuator/prometheus` e extrai as métricas Micrometer | job `bookstore` |
+| *Web scenario* | (no servidor) | verificação sintética de `GET /books` através do proxy | (não existe na base) |
+
+**Como cumpriria os requisitos do CA6:**
+
+| Requisito do CA6 | Implementação em Zabbix | Cobertura |
+|---|---|---|
+| Métricas de infraestrutura em todas as VMs | template *Linux by Zabbix agent* aplicado a cada host | total |
+| Métricas da aplicação (Actuator + Micrometer) | *master item* HTTP sobre `/actuator/prometheus` + *dependent items* com *Prometheus pattern* (por exemplo `bookstore_orders_placed_total`, `jvm_memory_used_bytes{area="heap"}`); LLD para `http_server_requests_seconds_count` por `uri` e `status` | total, com mais configuração |
+| Organização com labels (aplicação vs infraestrutura) | *host groups* (`edge`, `backend`, `data`, `observability`) e *tags* (`tier: application/infrastructure`) | total |
+| Deteção de indisponibilidade | triggers `nodata()` sobre `agent.ping` (host em baixo) e sobre o item HTTP (Bookstore em baixo); falha do *web scenario* | total |
+| Recording rules (agregação e rate) | *calculated items* (ex.: `avg_foreach(/*/system.cpu.util?[group="backend"],1m)`) e pré-processamento *change per second* | parcial (ver 5.4) |
+| Alertas com severidade, anotações e duração | triggers com severidade *Warning*/*High*/*Disaster*, nome e descrição com macros (`{HOST.NAME}`, `{ITEM.LASTVALUE}`) e funções com janela (`min(...,2m)`) | total |
+| Routing por severidade | duas *actions* com a condição "Trigger severity ≥ High" e "= Warning", cada uma com o seu *media type* e escalonamento | total |
+| Grouping de alertas | sem equivalente direto; aproximação com *event correlation* e tags | parcial |
+| Inibição | dependências entre triggers (ex.: "Bookstore em baixo" depende de "host app em baixo") | total |
+| Dashboard operacional | dashboard com widgets *Honeycomb* (disponibilidade), *Graph* (CPU, memória, débito, latência), *Item value* (métricas de negócio), *Problems* | total |
+| Variáveis job / grupo / instância | *Host navigator* e *Item navigator* a filtrar os restantes widgets; *template dashboards* por host | parcial |
+| Experiência de falha controlada | o mesmo cenário (H2 parado): trigger de erros 5xx → action *High* → widget *Problems* → gráficos do host db → recuperação | total |
+
 ### 5.3. Implementação
+
+A alternativa **não foi implementada**. Se fosse, a implementação seguiria a mesma abordagem *as-code* da base, na pasta `CA6/alternative/`:
+
+1. **Vagrantfile:** as mesmas VMs e IPs. Na monitor, porta 80 encaminhada para `localhost:8081`.
+2. **`provision/zabbix-server.sh` (monitor):** instalar o repositório oficial (`repo.zabbix.com`, Zabbix 7.0 LTS para Ubuntu 24.04), PostgreSQL, `zabbix-server-pgsql`, `zabbix-frontend-php` e `zabbix-nginx-conf`. Criar a base de dados, importar o esquema e gerar as credenciais em `secrets/`.
+3. **`provision/zabbix-agent.sh` (todas as VMs):** instalar o `zabbix-agent2` em modo ativo com `HostMetadata=<group>`, abrindo no ufw apenas o necessário em relação ao IP do monitor.
+4. **Configuração versionada** em `config/zabbix/`, aplicada por um script que usa a **API JSON-RPC** (com `curl` ou a coleção Ansible `community.zabbix`):
+   - *autoregistration action*: liga cada agente ao template *Linux by Zabbix agent* e ao *host group* indicado no `HostMetadata`;
+   - template `bookstore.yaml` (exportado/importado em YAML): *master item* HTTP, *dependent items*, regra LLD por `uri`/`status`, *calculated items* e triggers;
+   - *media type* webhook e duas *actions* por severidade;
+   - dashboard exportado em YAML.
+5. **Validação:** o script de provisionamento consulta a API (`host.get`, `item.get`, `trigger.get`) e falha se algum host não estiver disponível ou algum item não tiver dados, como o `monitor.sh` faz com os targets do Prometheus.
+6. **Demonstração:** repetir os cenários das secções 4.3 e 4.8 e comparar tempos de deteção e notificação.
+
 ### 5.4. Requisitos Não Cobertos e Limitações
+
+Como a alternativa não foi implementada, os requisitos de demonstração (evidências de alertas, dashboard e experiência de falha) **não estão cobertos** por esta solução. Ficam cobertos apenas pela solução base (secção 4).
+
+Ao nível do desenho, a análise identifica as seguintes limitações do Zabbix face aos requisitos do CA6:
+
+| Requisito | Limitação | Impacto |
+|---|---|---|
+| **Recording rules** | não existem regras que pré-calculem expressões arbitrárias e criem séries novas com labels. Os *calculated items* são calculados por host e por item, e o percentil de latência (`histogram_quantile`) exigiria um item JavaScript de pré-processamento sobre os buckets | as agregações (média por grupo, rácio de erros) são possíveis; os percentis são trabalhosos |
+| **Grouping de alertas** | as notificações são enviadas por problema. Não há `group_by` que junte vários problemas de um grupo de hosts numa só notificação | numa falha de uma VM inteira chegam várias notificações (mitigado com dependências entre triggers) |
+| **Modelo multidimensional** | cada combinação de labels (ex.: `uri` × `status`) tem de ser um item, criado por LLD | mais configuração e mais itens na base de dados do que séries no Prometheus |
+| **Configuração como código** | a configuração fica na base de dados; o versionamento depende de exports YAML e de scripts sobre a API | menos natural do que ficheiros YAML validados com `promtool`/`amtool`; risco de divergência se alguém alterar a configuração na interface |
+| **Variáveis do dashboard** | os navegadores de host/item da versão 7.0 filtram widgets, mas não há variáveis encadeadas definidas por query como no Grafana | o drill-down serviço → grupo → instância é menos flexível |
+| **Recursos** | servidor + PostgreSQL + PHP | a VM monitor precisaria de mais memória do que os 2 GB da base |
+
+**Reflexão.** Para este cenário (uma aplicação instrumentada com Micrometer e métricas expostas no formato Prometheus), a solução base é mais adequada:
+- as métricas da aplicação são consumidas sem tradução;
+- a PromQL permite as agregações, rácios e percentis pedidos;
+- toda a configuração vive em ficheiros versionados.
+
+O Zabbix seria preferível num ambiente com muitos servidores e equipamentos tradicionais (SNMP, autoregistration), em que interessam o escalonamento de notificações, a gestão de problemas (confirmação, manutenção) e um produto único com interface integrada.
 
 ---
 
